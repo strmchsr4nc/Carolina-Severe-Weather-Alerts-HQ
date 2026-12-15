@@ -66,6 +66,39 @@ TSUNAMI_FEEDS = {
     "PTWC": {"name": "Pacific Tsunami Warning Center", "url": "https://www.tsunami.gov/events/xml/PHEBAtom.xml", "channel": "ptwc-alerts"},
 }
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+
+SPC_BASE = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/SPC_wx_outlks/FeatureServer"
+SPC_CHANNEL = "spc-outlooks"
+SPC_POLL_SECONDS = max(300, int(os.getenv("SPC_POLL_SECONDS", "900")))
+SPC_LAYERS = {
+    "Day 1": [(1, "Categorical"), (3, "Tornado probability"), (5, "Hail probability"), (7, "Wind probability")],
+    "Day 2": [(9, "Categorical"), (11, "Tornado probability"), (13, "Hail probability"), (15, "Wind probability")],
+    "Day 3": [(17, "Categorical"), (19, "Severe probability")],
+    "Day 4": [(21, "Severe probability")], "Day 5": [(22, "Severe probability")],
+    "Day 6": [(23, "Severe probability")], "Day 7": [(24, "Severe probability")],
+    "Day 8": [(25, "Severe probability")],
+}
+# Major U.S. population centers used to identify cities inside SPC risk polygons.
+SPC_CITIES = {
+    "Seattle": (-122.3321,47.6062), "Portland": (-122.6765,45.5231), "San Francisco": (-122.4194,37.7749),
+    "Los Angeles": (-118.2437,34.0522), "San Diego": (-117.1611,32.7157), "Las Vegas": (-115.1398,36.1699),
+    "Phoenix": (-112.0740,33.4484), "Denver": (-104.9903,39.7392), "Salt Lake City": (-111.8910,40.7608),
+    "Dallas": (-96.7970,32.7767), "Houston": (-95.3698,29.7604), "Austin": (-97.7431,30.2672),
+    "San Antonio": (-98.4936,29.4241), "Oklahoma City": (-97.5164,35.4676), "Kansas City": (-94.5786,39.0997),
+    "Omaha": (-95.9980,41.2565), "Minneapolis": (-93.2650,44.9778), "Des Moines": (-93.6091,41.5868),
+    "St. Louis": (-90.1994,38.6270), "Chicago": (-87.6298,41.8781), "Milwaukee": (-87.9065,43.0389),
+    "Memphis": (-89.4012,35.1495), "Nashville": (-86.7816,36.1627), "New Orleans": (-90.0715,29.9511),
+    "Birmingham": (-86.8025,33.5207), "Atlanta": (-84.3880,33.7490), "Charlotte": (-80.8431,35.2271),
+    "Raleigh": (-78.6382,35.7796), "Greensboro": (-79.7910,36.0726), "Wilmington": (-77.9447,34.2257),
+    "Charleston": (-79.9311,32.7765), "Columbia": (-81.0348,34.0007), "Savannah": (-81.0998,32.0835),
+    "Jacksonville": (-81.6557,30.3322), "Tampa": (-82.4572,27.9506), "Orlando": (-81.3792,28.5383),
+    "Miami": (-80.1918,25.7617), "Louisville": (-85.7585,38.2527), "Indianapolis": (-86.1581,39.7684),
+    "Cincinnati": (-84.5120,39.1031), "Columbus": (-82.9988,39.9612), "Cleveland": (-81.6944,41.4993),
+    "Detroit": (-83.0458,42.3314), "Pittsburgh": (-80.0000,40.4406), "Buffalo": (-78.8784,42.8864),
+    "Washington, DC": (-77.0369,38.9072), "Baltimore": (-76.6122,39.2904), "Richmond": (-77.4360,37.5407),
+    "Norfolk": (-76.2859,36.8508), "Philadelphia": (-75.1652,39.9526), "New York City": (-74.0060,40.7128),
+    "Boston": (-71.0589,42.3601),
+}
 HURRICANE_FEEDS = {
     "NHC": {"name": "National Hurricane Center", "channel": "nhc-bulletins",
             "feeds": [("Atlantic Basin", "https://www.nhc.noaa.gov/index-at.xml"),
@@ -401,6 +434,133 @@ async def poll_hurricane_centers() -> None:
 
 @poll_hurricane_centers.before_loop
 async def before_hurricane_poll() -> None:
+    await bot.wait_until_ready()
+
+
+
+def point_in_ring(lon: float, lat: float, ring: list[list[float]]) -> bool:
+    inside = False
+    if len(ring) < 3:
+        return False
+    j = len(ring) - 1
+    for i, point in enumerate(ring):
+        xi, yi = point[0], point[1]
+        xj, yj = ring[j][0], ring[j][1]
+        if ((yi > lat) != (yj > lat)) and lon < (xj - xi) * (lat - yi) / ((yj - yi) or 1e-12) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def geometry_contains_city(geometry: dict[str, Any], lon: float, lat: float) -> bool:
+    rings = geometry.get("rings") or []
+    return any(point_in_ring(lon, lat, ring) for ring in rings)
+
+
+async def ensure_spc_channel(guild: discord.Guild) -> None:
+    category = discord.utils.get(guild.categories, name="STORM PREDICTION CENTER")
+    if category is None:
+        category = await guild.create_category("STORM PREDICTION CENTER", reason="Official NOAA SPC convective outlooks")
+    everyone = category.overwrites_for(guild.default_role)
+    everyone.view_channel = True
+    everyone.read_message_history = True
+    everyone.send_messages = False
+    everyone.send_messages_in_threads = False
+    everyone.add_reactions = False
+    await category.set_permissions(guild.default_role, overwrite=everyone, reason="Read-only SPC outlook feed")
+    channel = discord.utils.get(guild.text_channels, name=SPC_CHANNEL)
+    if channel is None:
+        channel = await guild.create_text_channel(SPC_CHANNEL, category=category,
+            topic="Official Storm Prediction Center Day 1–8 convective outlooks and probabilities; supplemental information only.")
+    elif channel.category_id != category.id:
+        await channel.edit(category=category, reason="Organize SPC outlook feed")
+    await make_alert_channel_read_only(channel)
+    await make_bot_can_post(channel)
+
+
+async def fetch_spc_layer(session: aiohttp.ClientSession, layer_id: int) -> list[dict[str, Any]]:
+    url = f"{SPC_BASE}/{layer_id}/query"
+    params = {"where": "1=1", "outFields": "*", "returnGeometry": "true",
+              "outSR": "4326", "f": "json", "resultRecordCount": "2000"}
+    async with session.get(url, params=params, headers={"User-Agent": NWS_USER_AGENT}) as response:
+        response.raise_for_status()
+        payload = await response.json()
+    if payload.get("error"):
+        raise RuntimeError(f"SPC GIS layer {layer_id}: {payload['error']}")
+    return payload.get("features", [])
+
+
+def summarize_spc_features(features: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    cities: set[str] = set()
+    labels: set[str] = set()
+    for feature in features:
+        attrs = feature.get("attributes") or {}
+        for key, value in attrs.items():
+            if value is not None and any(term in key.casefold() for term in ("label", "dn", "prob", "risk", "fill", "cat")):
+                text_value = str(value).strip()
+                if text_value and len(text_value) <= 80:
+                    labels.add(text_value)
+        geometry = feature.get("geometry") or {}
+        for city, (lon, lat) in SPC_CITIES.items():
+            if geometry_contains_city(geometry, lon, lat):
+                cities.add(city)
+    return sorted(labels), sorted(cities)
+
+
+async def poll_spc_outlooks() -> None:
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for day, layer_specs in SPC_LAYERS.items():
+            parts = []
+            city_hits: set[str] = set()
+            for layer_id, label in layer_specs:
+                try:
+                    features = await fetch_spc_layer(session, layer_id)
+                    values, cities = summarize_spc_features(features)
+                    city_hits.update(cities)
+                    if features:
+                        detail = ", ".join(values[:8]) if values else f"{len(features)} mapped risk area(s)"
+                        parts.append(f"**{label}:** {detail}")
+                    else:
+                        parts.append(f"**{label}:** No risk polygons currently plotted.")
+                except Exception:
+                    log.exception("SPC outlook retrieval failed for %s layer %s", day, layer_id)
+                    parts.append(f"**{label}:** Data temporarily unavailable.")
+            if not parts:
+                continue
+            city_text = ", ".join(sorted(city_hits)) if city_hits else "No listed major-city coordinates fall inside the plotted risk polygons."
+            signature = f"spc:{day}:" + "|".join(parts) + ":" + city_text
+            if was_posted(signature):
+                continue
+            embed = discord.Embed(
+                title=f"SPC {day} Convective Outlook",
+                description="\n".join(parts)[:3900],
+                color=discord.Color.orange(),
+                url="https://www.spc.noaa.gov/products/outlook/",
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.add_field(name="Major cities inside outlook risk areas", value=city_text[:1024], inline=False)
+            embed.set_footer(text="Source: NOAA/NWS Storm Prediction Center GIS • Outlook probabilities are forecast probabilities, not guarantees.")
+            channels = [c for guild in bot.guilds for c in guild.text_channels if c.name == SPC_CHANNEL]
+            delivered = 0
+            for channel in channels:
+                try:
+                    await channel.send(embed=embed)
+                    delivered += 1
+                except discord.Forbidden:
+                    log.exception("Cannot post SPC outlook in #%s", channel.name)
+            if delivered:
+                mark_posted(signature, "SPC", day)
+                log.info("Posted SPC %s outlook to %d channel(s); cities=%s", day, delivered, city_text)
+
+
+@tasks.loop(seconds=SPC_POLL_SECONDS)
+async def poll_spc() -> None:
+    await poll_spc_outlooks()
+
+
+@poll_spc.before_loop
+async def before_spc_poll() -> None:
     await bot.wait_until_ready()
 
 
@@ -742,12 +902,20 @@ async def on_ready() -> None:
             log.exception("Cannot finish hurricane channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
         except Exception:
             log.exception("Hurricane bulletin-channel setup failed in %s", guild.name)
+        try:
+            await ensure_spc_channel(guild)
+        except discord.Forbidden:
+            log.exception("Cannot configure SPC outlook channel in %s. Grant Manage Channels and Manage Roles.", guild.name)
+        except Exception:
+            log.exception("SPC outlook channel setup failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
     if not poll_tsunami_centers.is_running():
         poll_tsunami_centers.start()
     if not poll_hurricane_centers.is_running():
         poll_hurricane_centers.start()
+    if not poll_spc.is_running():
+        poll_spc.start()
 
 
 def directory_pages() -> list[str]:
