@@ -402,12 +402,12 @@ def directory_pages() -> list[str]:
         if not office_ids:
             continue
         category = STATE_NAMES[state_code].upper()
-        sections.append(category + "\\n" + "\\n".join(f"• #{channel_slug(office_id)}" for office_id in office_ids))
-    sections.append("TSUNAMI WARNING CENTERS\\n• #ntwc-alerts\\n• #ptwc-alerts")
+        sections.append(category + "\n" + "\n".join(f"• #{channel_slug(office_id)}" for office_id in office_ids))
+    sections.append("TSUNAMI WARNING CENTERS\n• #ntwc-alerts\n• #ptwc-alerts")
     pages: list[str] = []
     current = ""
     for section in sections:
-        candidate = section if not current else current + "\\n\\n" + section
+        candidate = section if not current else current + "\n\n" + section
         if len(candidate) > 1900 and current:
             pages.append(current)
             current = section
@@ -422,12 +422,12 @@ def directory_pages() -> list[str]:
 async def directory(interaction: discord.Interaction) -> None:
     pages = directory_pages()
     await interaction.response.send_message(
-        f"**NWS Alert Channel Directory — Page 1/{len(pages)}**\\n{pages[0]}",
+        f"**NWS Alert Channel Directory — Page 1/{len(pages)}**\n{pages[0]}",
         ephemeral=True,
     )
     for index, page in enumerate(pages[1:], start=2):
         await interaction.followup.send(
-            f"**NWS Alert Channel Directory — Page {index}/{len(pages)}**\\n{page}",
+            f"**NWS Alert Channel Directory — Page {index}/{len(pages)}**\n{page}",
             ephemeral=True,
         )
 
@@ -436,7 +436,7 @@ async def directory(interaction: discord.Interaction) -> None:
 async def directory_prefix(ctx: commands.Context) -> None:
     pages = directory_pages()
     for index, page in enumerate(pages, start=1):
-        await ctx.send(f"**NWS Alert Channel Directory — Page {index}/{len(pages)}**\\n{page}")
+        await ctx.send(f"**NWS Alert Channel Directory — Page {index}/{len(pages)}**\n{page}")
 
 
 @bot.command(name="tsunami")
