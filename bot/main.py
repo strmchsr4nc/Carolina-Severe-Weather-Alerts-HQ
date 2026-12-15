@@ -211,7 +211,12 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                             reason=f"WFO coverage channel for {STATE_NAMES[state]}")
                     log.info("Ensured #%s under %s", target, category_name)
                 if channel is not None:
-                    await make_alert_channel_read_only(channel)
+                    try:
+                        await make_alert_channel_read_only(channel)
+                    except discord.Forbidden:
+                        log.error("Missing permission to set read-only access for #%s under %s", target, category_name)
+                    except discord.HTTPException:
+                        log.exception("Could not set read-only access for #%s under %s", target, category_name)
 
 
 
@@ -414,11 +419,16 @@ async def on_ready() -> None:
     for guild in bot.guilds:
         try:
             await ensure_server_layout(guild)
+        except discord.Forbidden:
+            log.exception("Cannot finish WFO channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
+        except Exception:
+            log.exception("WFO alert-channel setup failed in %s", guild.name)
+        try:
             await ensure_tsunami_channels(guild)
         except discord.Forbidden:
-            log.exception("Cannot create channels in %s. Grant Manage Channels permission.", guild.name)
+            log.exception("Cannot finish tsunami channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
         except Exception:
-            log.exception("Automatic alert-channel setup failed in %s", guild.name)
+            log.exception("Tsunami alert-channel setup failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
     if not poll_tsunami_centers.is_running():
@@ -450,6 +460,98 @@ def directory_pages() -> list[str]:
     if current:
         pages.append(current)
     return pages
+
+
+@bot.tree.command(name="verifywfo", description="Audit every expected WFO channel against this Discord server")
+async def verify_wfo(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this command inside the alert Discord server.", ephemeral=True)
+        return
+    if not OFFICE_STATES:
+        await interaction.response.send_message("NOAA WFO coverage has not loaded yet. Try again shortly.", ephemeral=True)
+        return
+
+    guild = interaction.guild
+    expected = 0
+    present = 0
+    missing_by_state: dict[str, list[str]] = {}
+    read_only_ok = 0
+    read_only_unverified = 0
+    for state_code in sorted(STATE_NAMES, key=lambda code: STATE_NAMES[code].casefold()):
+        office_ids = sorted(
+            (office_id for office_id, states in OFFICE_STATES.items() if state_code in states),
+            key=lambda office_id: channel_slug(office_id).casefold(),
+        )
+        if not office_ids:
+            continue
+        category_name = STATE_NAMES[state_code].upper()
+        category = discord.utils.get(guild.categories, name=category_name)
+        for office_id in office_ids:
+            expected += 1
+            name = channel_slug(office_id)
+            channel = next(
+                (item for item in guild.text_channels
+                 if item.name == name and item.category_id == (category.id if category else None)),
+                None,
+            )
+            if channel is None:
+                missing_by_state.setdefault(STATE_NAMES[state_code], []).append(f"#{name}")
+                continue
+            present += 1
+            overwrite = channel.overwrites_for(guild.default_role)
+            if (overwrite.view_channel is True and overwrite.read_message_history is True
+                    and overwrite.send_messages is False
+                    and overwrite.send_messages_in_threads is False
+                    and overwrite.create_public_threads is False
+                    and overwrite.create_private_threads is False
+                    and overwrite.add_reactions is False):
+                read_only_ok += 1
+            else:
+                read_only_unverified += 1
+
+    tsunami_lines = []
+    tsunami_category = discord.utils.get(guild.categories, name="TSUNAMI WARNING CENTERS")
+    for config in TSUNAMI_FEEDS.values():
+        channel = discord.utils.get(guild.text_channels, name=config["channel"])
+        if channel is None:
+            tsunami_lines.append(f"Missing tsunami channel: #{config['channel']}")
+        elif tsunami_category is None or channel.category_id != tsunami_category.id:
+            tsunami_lines.append(f"Misplaced tsunami channel: #{config['channel']}")
+        else:
+            overwrite = channel.overwrites_for(guild.default_role)
+            is_read_only = (
+                overwrite.view_channel is True and overwrite.read_message_history is True
+                and overwrite.send_messages is False
+                and overwrite.send_messages_in_threads is False
+                and overwrite.create_public_threads is False
+                and overwrite.create_private_threads is False
+                and overwrite.add_reactions is False
+            )
+            tsunami_lines.append(f"{'#' + config['channel']}: present; " +
+                                 ("read-only permissions verified" if is_read_only else "read-only permissions NOT verified"))
+
+    lines = [
+        "**Live WFO Channel Audit**",
+        f"NOAA WFOs loaded: **{len(OFFICE_STATES)}**",
+        f"Expected state-category channel placements: **{expected}**",
+        f"Present: **{present}/{expected}**",
+        f"Missing placements: **{expected - present}**",
+        f"Read-only verified: **{read_only_ok}/{present}**",
+    ]
+    if read_only_unverified:
+        lines.append(f"Read-only permissions need review: **{read_only_unverified}**")
+    if missing_by_state:
+        lines.append("\n**Missing channels by state/category**")
+        for state_name, names in missing_by_state.items():
+            lines.append(f"**{state_name}:** {', '.join(names)}")
+    if tsunami_lines:
+        lines.append("\n**Tsunami channels**")
+        lines.extend(tsunami_lines)
+    report = "\n".join(lines)
+    chunks = [report[i:i + 1850] for i in range(0, len(report), 1850)]
+    await interaction.response.send_message(chunks[0], ephemeral=True)
+    for chunk in chunks[1:]:
+        await interaction.followup.send(chunk, ephemeral=True)
 
 
 @bot.tree.command(name="directory", description="Show all NWS alert channels alphabetically by state")
