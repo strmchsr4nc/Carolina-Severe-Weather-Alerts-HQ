@@ -405,8 +405,12 @@ async def before_poll() -> None:
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
     try:
-        synced = await bot.tree.sync()
-        log.info("Synchronized %d Discord application commands", len(synced))
+        # Register commands directly to each connected server so they appear immediately,
+        # rather than waiting for Discord's global-command propagation.
+        for guild in bot.guilds:
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            log.info("Synchronized %d guild application commands in %s (%s)", len(synced), guild.name, guild.id)
     except Exception:
         log.exception("Could not synchronize Discord application commands")
     timeout = aiohttp.ClientTimeout(total=90)
