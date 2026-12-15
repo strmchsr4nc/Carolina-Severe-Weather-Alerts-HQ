@@ -169,6 +169,11 @@ async def make_bot_can_post(channel: discord.TextChannel) -> None:
     if bot_member is None:
         raise RuntimeError("Bot member is unavailable for this guild")
     overwrite = channel.overwrites_for(bot_member)
+    # If an administrator has already granted the bot member-specific posting
+    # access, do not attempt a redundant permission edit on every startup.
+    if (overwrite.view_channel is True and overwrite.read_message_history is True
+            and overwrite.send_messages is True and overwrite.embed_links is True):
+        return
     overwrite.view_channel = True
     overwrite.read_message_history = True
     overwrite.send_messages = True
@@ -654,7 +659,7 @@ async def diagnose_permissions(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(report[:1900], ephemeral=True)
 
 
-@bot.tree.command(name="testdelivery", description="Send clearly labeled test embeds to one WFO and one tsunami channel")
+@bot.tree.command(name="testdelivery", description="Send clearly labeled test embeds to a WFO, NTWC, and PTWC channel")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def test_delivery(interaction: discord.Interaction) -> None:
     if interaction.guild is None:
@@ -668,10 +673,11 @@ async def test_delivery(interaction: discord.Interaction) -> None:
          if channel.name.startswith("wfo-") and channel.category is not None),
         None,
     )
-    tsunami_channel = discord.utils.get(guild.text_channels, name="ntwc-alerts")
+    ntwc_channel = discord.utils.get(guild.text_channels, name="ntwc-alerts")
+    ptwc_channel = discord.utils.get(guild.text_channels, name="ptwc-alerts")
     results: list[str] = []
 
-    for label, channel in (("WFO", wfo_channel), ("Tsunami", tsunami_channel)):
+    for label, channel in (("WFO", wfo_channel), ("NTWC", ntwc_channel), ("PTWC", ptwc_channel)):
         if channel is None:
             results.append(f"{label}: channel not found")
             continue
