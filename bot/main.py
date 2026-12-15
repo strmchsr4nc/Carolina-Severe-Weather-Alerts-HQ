@@ -87,7 +87,7 @@ def channel_slug(office_id: str) -> str:
     """Return descriptive channel names such as wfo-gray-me."""
     info = OFFICES.get(office_id, {})
     label = str(info.get("name") or office_id)
-    label = re.sub(r"^National Weather Service\\s+", "", label, flags=re.IGNORECASE)
+    label = re.sub(r"^National Weather Service\s+", "", label, flags=re.IGNORECASE)
     slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
     return f"wfo-{slug or office_id.lower()}"[:100]
 
