@@ -978,6 +978,31 @@ async def before_poll() -> None:
 
 
 @bot.event
+async def remove_optional_alert_channels(guild: discord.Guild) -> None:
+    """Remove SPC, hurricane-center, and tsunami-center channels/categories."""
+    channel_names = {
+        "spc-outlooks", "spc-mesoscale-discussions",
+        "nhc-bulletins", "cphc-bulletins",
+        "ntwc-alerts", "ptwc-alerts",
+    }
+    category_names = {
+        "STORM PREDICTION CENTER",
+        "HURRICANE CENTERS",
+        "TSUNAMI WARNING CENTERS",
+    }
+    for channel in list(guild.text_channels):
+        if channel.name in channel_names:
+            await channel.delete(reason="User requested removal of SPC, hurricane, and tsunami channels")
+            log.info("Removed optional alert channel #%s", channel.name)
+    for category in list(guild.categories):
+        if category.name in category_names:
+            # Delete any remaining children in these dedicated categories.
+            for child in list(category.channels):
+                await child.delete(reason="User requested removal of SPC, hurricane, and tsunami channels")
+            await category.delete(reason="User requested removal of SPC, hurricane, and tsunami categories")
+            log.info("Removed optional alert category %s", category.name)
+
+
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
     try:
