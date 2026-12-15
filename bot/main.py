@@ -139,20 +139,11 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
 
 
 async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
-    """Fetch active alerts nationwide instead of polling selected states."""
-    url = "https://api.weather.gov/alerts/active?limit=500"
+    """Fetch the complete nationwide active-alert collection."""
+    url = "https://api.weather.gov/alerts/active"
     async with session.get(url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as response:
         response.raise_for_status()
-        payload = await response.json()
-        features = payload.get("features", [])
-        next_url = (payload.get("pagination") or {}).get("next")
-        while next_url:
-            async with session.get(next_url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as page:
-                page.raise_for_status()
-                payload = await page.json()
-                features.extend(payload.get("features", []))
-                next_url = (payload.get("pagination") or {}).get("next")
-        return features
+        return (await response.json()).get("features", [])
 
 
 async def ensure_office_channel(office_id: str) -> discord.TextChannel | None:
