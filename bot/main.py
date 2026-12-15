@@ -554,6 +554,82 @@ async def verify_wfo(interaction: discord.Interaction) -> None:
         await interaction.followup.send(chunk, ephemeral=True)
 
 
+@bot.tree.command(name="diagnosepermissions", description="Inspect the bot's effective Discord permissions without changing anything")
+async def diagnose_permissions(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this command inside the alert Discord server.", ephemeral=True)
+        return
+
+    guild = interaction.guild
+    member = guild.me
+    if member is None and bot.user is not None:
+        try:
+            member = await guild.fetch_member(bot.user.id)
+        except discord.HTTPException:
+            member = None
+    if member is None:
+        await interaction.response.send_message("Could not retrieve the bot's server member record.", ephemeral=True)
+        return
+
+    gp = member.guild_permissions
+    role_lines = [
+        f"{role.name} (position {role.position}; managed={role.managed})"
+        for role in sorted(member.roles, key=lambda item: item.position, reverse=True)
+    ]
+    lines = [
+        "**Bot Permission Diagnostic — read-only check**",
+        f"Bot member: {member} ({member.id})",
+        f"Server permissions: Manage Channels={gp.manage_channels}; Manage Roles={gp.manage_roles}; Administrator={gp.administrator}",
+        "Bot roles (highest first): " + "; ".join(role_lines),
+    ]
+
+    category = discord.utils.get(guild.categories, name="NORTH CAROLINA")
+    if category is None:
+        lines.append("NORTH CAROLINA category: NOT FOUND")
+    else:
+        cp = category.permissions_for(member)
+        everyone_overwrite = category.overwrites_for(guild.default_role)
+        bot_role_overwrites = [
+            f"{role.name}: {overwrite.pair()[0]} / {overwrite.pair()[1]}"
+            for role, overwrite in category.overwrites.items()
+            if role == member or (isinstance(role, discord.Role) and role in member.roles)
+        ]
+        lines.append(
+            f"NORTH CAROLINA category effective permissions: "
+            f"Manage Channels={cp.manage_channels}; Manage Roles={cp.manage_roles}; "
+            f"View Channel={cp.view_channel}; Send Messages={cp.send_messages}"
+        )
+        lines.append(
+            "Category @everyone overwrite: "
+            f"view={everyone_overwrite.view_channel}, send={everyone_overwrite.send_messages}, "
+            f"history={everyone_overwrite.read_message_history}"
+        )
+        if bot_role_overwrites:
+            lines.append("Category bot/member-role overwrites: " + "; ".join(bot_role_overwrites))
+
+        sample = next(
+            (channel for channel in guild.text_channels
+             if channel.category_id == category.id and channel.name.startswith("wfo-")),
+            None,
+        )
+        if sample is not None:
+            effective = sample.permissions_for(member)
+            lines.append(
+                f"Sample channel #{sample.name} effective permissions: "
+                f"Manage Channels={effective.manage_channels}; Manage Roles={effective.manage_roles}; "
+                f"View Channel={effective.view_channel}; Send Messages={effective.send_messages}"
+            )
+            lines.append(
+                "Sample channel @everyone overwrite: "
+                + str(sample.overwrites_for(guild.default_role))
+            )
+        else:
+            lines.append("No WFO text channel found under NORTH CAROLINA to inspect.")
+
+    report = "\\n".join(lines)
+    await interaction.response.send_message(report[:1900], ephemeral=True)
+
+
 @bot.tree.command(name="directory", description="Show all NWS alert channels alphabetically by state")
 async def directory(interaction: discord.Interaction) -> None:
     pages = directory_pages()
