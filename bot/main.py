@@ -269,6 +269,8 @@ async def ensure_tsunami_channels(guild: discord.Guild) -> None:
         elif channel.category_id != category.id:
             await channel.edit(category=category, reason="Organize tsunami center alert channels")
         await make_alert_channel_read_only(channel)
+        await make_bot_can_post(channel)
+        log.info("Configured read-only member access and bot posting access for #%s", channel_name)
 
 
 def atom_text(entry: ET.Element, tag: str) -> str:
