@@ -92,6 +92,7 @@ async def load_nws_coverage(session: aiohttp.ClientSession) -> None:
     office_rows = await gis_features(session, 1, "cwa,fullstaid,citystate,city,state,st")
     zone_rows = await gis_features(session, 8, "state,cwa")
     cwa_to_office: dict[str, str] = {}
+    OFFICE_STATES.clear()
     for row in office_rows:
         cwa = str(row.get("cwa") or "").strip().upper()
         office_id = str(row.get("fullstaid") or "").strip().upper()
@@ -101,7 +102,11 @@ async def load_nws_coverage(session: aiohttp.ClientSession) -> None:
                 "name": str(row.get("citystate") or row.get("city") or cwa).strip(),
                 "aliases": [str(row.get("city") or "").strip().casefold()]
             }
-    OFFICE_STATES.clear()
+            # Every WFO must have at least its office-location state. Zone coverage
+            # below adds every additional state served by that office.
+            home_state = str(row.get("st") or "").strip().upper()
+            if home_state in STATE_NAMES:
+                OFFICE_STATES.setdefault(office_id, set()).add(home_state)
     for row in zone_rows:
         cwa = str(row.get("cwa") or "").strip().upper()[:3]
         state = str(row.get("state") or "").strip().upper()
