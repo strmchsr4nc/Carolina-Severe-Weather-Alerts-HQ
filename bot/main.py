@@ -461,10 +461,19 @@ def geometry_contains_city(geometry: dict[str, Any], lon: float, lat: float) -> 
 
 
 async def ensure_spc_channel(guild: discord.Guild) -> None:
-    """Configure SPC permissions once at category level; child channels inherit them."""
+    """Configure SPC category permissions and create missing feed channels.
+
+    Do not move or resynchronize the pre-existing outlook channel here: Discord
+    can reject edits to an existing channel even when the bot can create new
+    channels. The MCD channel is created under the category and inherits its
+    read-only/member and bot-publishing overwrites.
+    """
     category = discord.utils.get(guild.categories, name="STORM PREDICTION CENTER")
     if category is None:
-        category = await guild.create_category("STORM PREDICTION CENTER", reason="Official NOAA SPC convective outlooks")
+        category = await guild.create_category(
+            "STORM PREDICTION CENTER",
+            reason="Official NOAA SPC convective outlooks",
+        )
 
     everyone = category.overwrites_for(guild.default_role)
     everyone.view_channel = True
@@ -474,11 +483,12 @@ async def ensure_spc_channel(guild: discord.Guild) -> None:
     everyone.create_public_threads = False
     everyone.create_private_threads = False
     everyone.add_reactions = False
-    await category.set_permissions(guild.default_role, overwrite=everyone, reason="Read-only SPC outlook category")
+    await category.set_permissions(
+        guild.default_role,
+        overwrite=everyone,
+        reason="Read-only SPC outlook category",
+    )
 
-    # A single category-level member overwrite avoids repeated child-channel
-    # permission edits, which can fail when Discord role hierarchy/overwrites
-    # restrict channel-level permission management.
     bot_member = guild.me
     if bot_member is None:
         raise RuntimeError("Bot member is unavailable for SPC channel setup")
@@ -488,27 +498,47 @@ async def ensure_spc_channel(guild: discord.Guild) -> None:
     bot_overwrite.send_messages = True
     bot_overwrite.embed_links = True
     await category.set_permissions(
-        bot_member, overwrite=bot_overwrite,
-        reason="Allow SPC alert bot to publish while members remain read-only")
+        bot_member,
+        overwrite=bot_overwrite,
+        reason="Allow SPC alert bot to publish while members remain read-only",
+    )
 
-    channel = discord.utils.get(guild.text_channels, name=SPC_CHANNEL)
-    if channel is None:
-        channel = await guild.create_text_channel(
-            SPC_CHANNEL, category=category, sync_permissions=True,
-            topic="Official Storm Prediction Center Day 1–8 convective outlooks and probabilities; supplemental information only.")
-    elif channel.category_id != category.id or not channel.permissions_synced:
-        await channel.edit(category=category, sync_permissions=True, reason="Synchronize SPC outlook channel with read-only category")
+    outlook_channel = discord.utils.get(guild.text_channels, name=SPC_CHANNEL)
+    if outlook_channel is None:
+        outlook_channel = await guild.create_text_channel(
+            SPC_CHANNEL,
+            category=category,
+            sync_permissions=True,
+            topic="Official Storm Prediction Center Day 1–8 convective outlooks and probabilities; supplemental information only.",
+            reason="Official SPC convective outlook feed",
+        )
+        log.info("Created SPC outlook channel #%s", SPC_CHANNEL)
+    else:
+        log.info(
+            "Leaving existing #%s channel settings unchanged (category_id=%s, permissions_synced=%s)",
+            SPC_CHANNEL, outlook_channel.category_id, outlook_channel.permissions_synced,
+        )
 
     mcd_channel = discord.utils.get(guild.text_channels, name=SPC_MCD_CHANNEL)
     if mcd_channel is None:
         mcd_channel = await guild.create_text_channel(
-            SPC_MCD_CHANNEL, category=category, sync_permissions=True,
+            SPC_MCD_CHANNEL,
+            category=category,
+            sync_permissions=True,
             topic="Official NOAA/NWS Storm Prediction Center Mesoscale Discussions (MCDs), including severe-weather watch-potential discussions.",
-            reason="Official SPC mesoscale discussion feed")
-    elif mcd_channel.category_id != category.id or not mcd_channel.permissions_synced:
-        await mcd_channel.edit(category=category, sync_permissions=True, reason="Synchronize SPC mesoscale channel with read-only category")
+            reason="Official SPC mesoscale discussion feed",
+        )
+        log.info("Created SPC mesoscale discussion channel #%s", SPC_MCD_CHANNEL)
+    else:
+        log.info(
+            "Found existing SPC mesoscale channel #%s (category_id=%s, permissions_synced=%s)",
+            SPC_MCD_CHANNEL, mcd_channel.category_id, mcd_channel.permissions_synced,
+        )
 
-    log.info("Configured SPC outlook and mesoscale channels with inherited read-only member permissions: #%s, #%s", SPC_CHANNEL, SPC_MCD_CHANNEL)
+    log.info(
+        "SPC feed channels available: #%s and #%s",
+        SPC_CHANNEL, SPC_MCD_CHANNEL,
+    )
 
 
 async def fetch_spc_layer(session: aiohttp.ClientSession, layer_id: int) -> list[dict[str, Any]]:
