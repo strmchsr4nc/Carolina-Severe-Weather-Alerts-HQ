@@ -840,7 +840,8 @@ async def verify_wfo(interaction: discord.Interaction) -> None:
         lines.append("\n**Tsunami channels**")
         lines.extend(tsunami_lines)
     report = "\n".join(lines)
-    chunks = [report[i:i + 1850] for i in range(0, len(report), 1850)]    await interaction.response.send_message(chunks[0], ephemeral=True)
+    chunks = [report[i:i + 1850] for i in range(0, len(report), 1850)]
+    await interaction.response.send_message(chunks[0], ephemeral=True)
     for chunk in chunks[1:]:
         await interaction.followup.send(chunk, ephemeral=True)
 
