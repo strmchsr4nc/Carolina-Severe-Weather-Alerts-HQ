@@ -496,33 +496,44 @@ async def channels_for_office(office_id: str) -> list[discord.TextChannel]:
 
 
 TARGET_FACEBOOK_STATES = {
-    "VA": {"Virginia", "51", "051"},
-    "NC": {"North Carolina", "37", "037"},
-    "SC": {"South Carolina", "45", "045"},
+    "VA": {"Virginia", "51"},
+    "NC": {"North Carolina", "37"},
+    "SC": {"South Carolina", "45"},
 }
 
 
 def alert_affects_facebook_states(props: dict[str, Any]) -> bool:
-    """Match explicit state names, UGC zone prefixes, or SAME/FIPS county prefixes."""
+    """Match explicit state names, UGC zone IDs, or SAME/FIPS state prefixes."""
     area_desc = str(props.get("areaDesc") or "").casefold()
-    if any(name.casefold() in area_desc for code in ("VA", "NC", "SC")
-           for name in ({"VA": "Virginia", "NC": "North Carolina", "SC": "South Carolina"}[code],)):
+    if any(name.casefold() in area_desc for names in TARGET_FACEBOOK_STATES.values()
+           for name in names if not name.isdigit()):
         return True
 
     geocode = props.get("geocode") or {}
-    codes: list[str] = []
-    for key in ("UGC", "SAME"):
-        values = geocode.get(key) or []
-        if isinstance(values, str):
-            values = [values]
-        codes.extend(str(value).strip().upper() for value in values)
-    zones = props.get("affectedZones") or []
-    codes.extend(str(value).rstrip("/").split("/")[-1].upper() for value in zones)
+    ugc_values = geocode.get("UGC") or []
+    same_values = geocode.get("SAME") or []
+    if isinstance(ugc_values, str):
+        ugc_values = [ugc_values]
+    if isinstance(same_values, str):
+        same_values = [same_values]
 
-    for value in codes:
-        if value.startswith(("VA", "NC", "SC")):
+    # NWS UGC identifiers begin with the two-letter state code (e.g. NCZ037).
+    for value in ugc_values:
+        code = str(value).strip().upper()
+        if code.startswith(("VA", "NC", "SC")):
             return True
-        if value.startswith(("051", "037", "045")):
+
+    # SAME/FIPS county identifiers begin with the two-digit state FIPS code:
+    # Virginia=51, North Carolina=37, South Carolina=45.
+    for value in same_values:
+        digits = "".join(ch for ch in str(value) if ch.isdigit())
+        if len(digits) >= 2 and digits[:2] in {"51", "37", "45"}:
+            return True
+
+    # affectedZones contains NWS zone URLs whose final segment is a UGC identifier.
+    for value in props.get("affectedZones") or []:
+        zone_id = str(value).rstrip("/").split("/")[-1].upper()
+        if zone_id.startswith(("VA", "NC", "SC")):
             return True
     return False
 
@@ -534,8 +545,14 @@ async def post_facebook_alert(session: aiohttp.ClientSession, alert_id: str,
     if not FACEBOOK_PAGE_ID or not FACEBOOK_PAGE_ACCESS_TOKEN:
         log.error("Facebook alerts are enabled but FACEBOOK_PAGE_ID or FACEBOOK_PAGE_ACCESS_TOKEN is missing")
         return False
-    with sqlite3.connect(DATABASE_PATH) as db:
-        if db.execute("SELECT 1 FROM facebook_posts WHERE alert_id=?", (alert_id,)).fetchone():
+    # Reserve the alert ID atomically before calling Facebook. This prevents two
+    # concurrent poll/processing tasks from publishing the same NWS alert.
+    with sqlite3.connect(DATABASE_PATH, timeout=30) as db:
+        cursor = db.execute(
+            "INSERT OR IGNORE INTO facebook_posts(alert_id,facebook_post_id,posted_at) VALUES(?,?,?)",
+            (alert_id, "__PENDING__", datetime.now(timezone.utc).isoformat()))
+        if cursor.rowcount == 0:
+            log.info("Facebook duplicate suppressed for NWS alert %s", alert_id)
             return True
 
     headline = str(props.get("headline") or event).strip()
@@ -564,16 +581,22 @@ async def post_facebook_alert(session: aiohttp.ClientSession, alert_id: str,
         async with session.post(endpoint, data=payload) as response:
             result = await response.json(content_type=None)
             if response.status >= 400 or not result.get("id"):
-                log.error("Facebook alert publish failed (HTTP %s): %s", response.status,
+                log.error("Facebook alert publish failed for NWS alert %s (HTTP %s): %s", alert_id, response.status,
                           result.get("error", {}).get("message", "No post ID returned"))
+                with sqlite3.connect(DATABASE_PATH) as db:
+                    db.execute("DELETE FROM facebook_posts WHERE alert_id=? AND facebook_post_id='__PENDING__'",
+                               (alert_id,))
                 return False
         with sqlite3.connect(DATABASE_PATH) as db:
-            db.execute("INSERT OR IGNORE INTO facebook_posts(alert_id,facebook_post_id,posted_at) VALUES(?,?,?)",
-                       (alert_id, str(result["id"]), datetime.now(timezone.utc).isoformat()))
-        log.info("Published NWS %s to configured Facebook Page (post id %s)", event, result["id"])
+            db.execute("UPDATE facebook_posts SET facebook_post_id=?, posted_at=? WHERE alert_id=? AND facebook_post_id='__PENDING__'",
+                       (str(result["id"]), datetime.now(timezone.utc).isoformat(), alert_id))
+        log.info("Published NWS %s alert %s to configured Facebook Page (post id %s)", event, alert_id, result["id"])
         return True
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         log.exception("Facebook alert publishing request failed for NWS alert %s", alert_id)
+        with sqlite3.connect(DATABASE_PATH) as db:
+            db.execute("DELETE FROM facebook_posts WHERE alert_id=? AND facebook_post_id='__PENDING__'",
+                       (alert_id,))
         return False
 
 
