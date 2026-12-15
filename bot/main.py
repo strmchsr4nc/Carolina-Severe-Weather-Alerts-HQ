@@ -67,7 +67,6 @@ def office_from_alert(props: dict[str, Any]) -> str | None:
         if any(alias.casefold() in folded for alias in info["aliases"]):
             return office_id
 
-    # Nationwide fallback: NWS senderName identifies the issuing office.
     sender_name = str(props.get("senderName") or props.get("issuingOffice") or "").strip()
     if not sender_name:
         return None
@@ -80,12 +79,17 @@ def office_from_alert(props: dict[str, Any]) -> str | None:
     if not slug:
         return None
     office_key = f"WFO-{slug}"
-    OFFICES.setdefault(office_key, {"name": sender_name, "aliases": []})
+    OFFICES.setdefault(office_key, {"name": label, "aliases": []})
     return office_key
 
 
 def channel_slug(office_id: str) -> str:
-    return office_id.lower()
+    """Return descriptive channel names such as wfo-gray-me."""
+    info = OFFICES.get(office_id, {})
+    label = str(info.get("name") or office_id)
+    label = re.sub(r"^National Weather Service\\s+", "", label, flags=re.IGNORECASE)
+    slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
+    return f"wfo-{slug or office_id.lower()}"[:100]
 
 
 def iso(value: str | None) -> str:
@@ -113,7 +117,7 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
 
 
 async def ensure_server_layout(guild: discord.Guild) -> None:
-    """Create the single office category and its WFO channels, without duplicates."""
+    """Create WFO channels and rename legacy ID-only channels in place."""
     async with setup_lock:
         category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
         if category is None:
@@ -123,19 +127,35 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
             )
             log.info("Created category %s in %s", CATEGORY_NAME, guild.name)
         for office_id, info in OFFICES.items():
-            slug = channel_slug(office_id)
-            channel = discord.utils.get(guild.text_channels, name=slug)
+            target_name = channel_slug(office_id)
+            channel = discord.utils.get(guild.text_channels, name=target_name)
             if channel is None:
+                channel = discord.utils.get(guild.text_channels, name=office_id.lower())
+                if channel is not None:
+                    await channel.edit(
+                        name=target_name,
+                        category=category,
+                        topic=f"NWS alerts issued by {office_id} — {info['name']}",
+                        reason="Rename legacy WFO channel to descriptive office format",
+                    )
+                    log.info("Renamed legacy #%s to #%s", office_id.lower(), target_name)
+                    continue
                 await guild.create_text_channel(
-                    slug,
+                    target_name,
                     category=category,
                     topic=f"NWS alerts issued by {office_id} — {info['name']}",
-                    reason="Automatic NWS office channel setup",
+                    reason="Automatic setup for NWS office channel",
                 )
-                log.info("Created #%s in %s", slug, guild.name)
-            elif channel.category_id != category.id:
-                await channel.edit(category=category, reason="Place WFO channel in NWS OFFICE ALERTS")
-                log.info("Moved #%s into %s", slug, CATEGORY_NAME)
+                log.info("Created #%s in %s", target_name, guild.name)
+            else:
+                updates = {}
+                if channel.category_id != category.id:
+                    updates["category"] = category
+                topic = f"NWS alerts issued by {office_id} — {info['name']}"
+                if channel.topic != topic:
+                    updates["topic"] = topic
+                if updates:
+                    await channel.edit(**updates, reason="Update WFO channel configuration")
 
 
 async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
@@ -148,7 +168,8 @@ async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, 
 
 async def ensure_office_channel(office_id: str) -> discord.TextChannel | None:
     """Find or create a channel for a newly encountered WFO sender."""
-    channel = discord.utils.get(bot.get_all_channels(), name=channel_slug(office_id))
+    target_name = channel_slug(office_id)
+    channel = discord.utils.get(bot.get_all_channels(), name=target_name)
     if channel is not None:
         return channel
     info = OFFICES.get(office_id)
@@ -160,7 +181,7 @@ async def ensure_office_channel(office_id: str) -> discord.TextChannel | None:
             category = await guild.create_category(CATEGORY_NAME, reason="Nationwide WFO alert setup")
         try:
             channel = await guild.create_text_channel(
-                channel_slug(office_id),
+                target_name,
                 category=category,
                 topic=f"NWS alerts issued by {office_id} — {info['name']}",
                 reason="Automatic channel creation for nationwide NWS office coverage",
@@ -240,7 +261,7 @@ async def on_ready() -> None:
 @bot.command(name="offices")
 async def offices(ctx: commands.Context) -> None:
     lines = [f"`{code}` — {info['name']} → `#{channel_slug(code)}`" for code, info in OFFICES.items()]
-    await ctx.reply("**Configured NWS offices**\n" + "\n".join(lines), mention_author=False)
+    await ctx.reply("**Configured NWS offices**\\n" + "\\n".join(lines), mention_author=False)
 
 
 if __name__ == "__main__":
