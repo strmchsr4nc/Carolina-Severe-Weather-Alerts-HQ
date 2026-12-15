@@ -18,6 +18,7 @@ log = logging.getLogger("cswa")
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
+HURRICANE_POLL_SECONDS = max(60, int(os.getenv("HURRICANE_POLL_SECONDS", "300")))
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/alerts.sqlite3")
 GIS_BASE = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/FeatureServer"
@@ -61,6 +62,13 @@ TSUNAMI_FEEDS = {
     "PTWC": {"name": "Pacific Tsunami Warning Center", "url": "https://www.tsunami.gov/events/xml/PHEBAtom.xml", "channel": "ptwc-alerts"},
 }
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
+HURRICANE_FEEDS = {
+    "NHC": {"name": "National Hurricane Center", "channel": "nhc-bulletins",
+            "feeds": [("Atlantic Basin", "https://www.nhc.noaa.gov/index-at.xml"),
+                      ("Eastern Pacific Basin", "https://www.nhc.noaa.gov/index-ep.xml")]},
+    "CPHC": {"name": "Central Pacific Hurricane Center", "channel": "cphc-bulletins",
+             "feeds": [("Central Pacific Basin", "https://www.nhc.noaa.gov/index-cp.xml")]},
+}
 
 
 def init_db() -> None:
@@ -278,6 +286,118 @@ async def ensure_tsunami_channels(guild: discord.Guild) -> None:
         log.info("Configured read-only member access and bot posting access for #%s", channel_name)
 
 
+
+async def ensure_hurricane_channels(guild: discord.Guild) -> None:
+    category_name = "HURRICANE CENTERS"
+    category = discord.utils.get(guild.categories, name=category_name)
+    if category is None:
+        category = await guild.create_category(category_name, reason="Official NOAA hurricane center bulletins")
+    everyone = category.overwrites_for(guild.default_role)
+    everyone.view_channel = True
+    everyone.read_message_history = True
+    everyone.send_messages = False
+    everyone.send_messages_in_threads = False
+    everyone.create_public_threads = False
+    everyone.create_private_threads = False
+    everyone.add_reactions = False
+    await category.set_permissions(guild.default_role, overwrite=everyone, reason="Read-only hurricane bulletin category")
+    for center_id, config in HURRICANE_FEEDS.items():
+        name = config["channel"]
+        channel = discord.utils.get(guild.text_channels, name=name)
+        if channel is None:
+            channel = await guild.create_text_channel(name, category=category,
+                topic=f"Official {config['name']} RSS bulletins. Follow official instructions.",
+                reason=f"Official {config['name']} bulletin channel")
+        elif channel.category_id != category.id:
+            await channel.edit(category=category, reason="Organize hurricane center bulletin channels")
+        await make_alert_channel_read_only(channel)
+        await make_bot_can_post(channel)
+        log.info("Configured hurricane bulletin channel #%s", name)
+
+
+def xml_child_text(parent: ET.Element, name: str) -> str:
+    for node in parent.iter():
+        if node.tag.rsplit("}", 1)[-1].casefold() == name.casefold():
+            return " ".join("".join(node.itertext()).split())
+    return ""
+
+
+async def fetch_hurricane_feed(session: aiohttp.ClientSession, url: str) -> list[dict[str, str]]:
+    headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml"}
+    async with session.get(url, headers=headers) as response:
+        response.raise_for_status()
+        raw = await response.text()
+    root = ET.fromstring(raw)
+    nodes = [node for node in root.iter() if node.tag.rsplit("}", 1)[-1].casefold() in ("item", "entry")]
+    results = []
+    for node in nodes:
+        link = ""
+        for child in node:
+            if child.tag.rsplit("}", 1)[-1].casefold() == "link":
+                link = child.get("href") or " ".join("".join(child.itertext()).split())
+                if link:
+                    break
+        title = xml_child_text(node, "title") or "Hurricane Center Bulletin"
+        summary = xml_child_text(node, "description") or xml_child_text(node, "summary") or xml_child_text(node, "content")
+        entry_id = xml_child_text(node, "guid") or xml_child_text(node, "id") or link or title
+        updated = xml_child_text(node, "pubDate") or xml_child_text(node, "updated") or xml_child_text(node, "published")
+        results.append({"id": entry_id, "title": title, "summary": summary, "updated": updated, "url": link})
+    return results
+
+
+async def deliver_hurricane_bulletin(center_id: str, basin: str, entry: dict[str, str]) -> None:
+    alert_id = f"hurricane:{center_id}:{basin}:{entry.get('id') or entry.get('url')}"
+    if alert_id.endswith(":") or was_posted(alert_id):
+        return
+    config = HURRICANE_FEEDS[center_id]
+    channels = [ch for guild in bot.guilds for ch in guild.text_channels if ch.name == config["channel"]]
+    if not channels:
+        log.warning("No Discord channel found for hurricane center %s", center_id)
+        return
+    description = entry.get("summary") or "Open the official bulletin for details."
+    if len(description) > 3900:
+        description = description[:3897] + "..."
+    title = entry.get("title") or f"{config['name']} Bulletin"
+    embed = discord.Embed(title=title[:256], description=description,
+        color=discord.Color.red() if any(word in title.casefold() for word in ("warning", "watch", "hurricane", "tropical storm")) else discord.Color.blue(),
+        url=entry.get("url") or None)
+    embed.add_field(name="Issuing Center", value=config["name"], inline=False)
+    embed.add_field(name="Basin", value=basin, inline=True)
+    if entry.get("updated"):
+        embed.add_field(name="Bulletin Time", value=entry["updated"][:100], inline=True)
+    embed.set_footer(text="Official NOAA/NWS hurricane center RSS • Follow official instructions")
+    delivered = 0
+    for channel in channels:
+        try:
+            await channel.send(embed=embed)
+            delivered += 1
+        except discord.Forbidden:
+            log.exception("Cannot post hurricane bulletin in #%s", channel.name)
+    if delivered:
+        mark_posted(alert_id, center_id, "Hurricane Center Bulletin")
+        log.info("Posted %s bulletin to %d channel(s): %s", center_id, delivered, title)
+
+
+@tasks.loop(seconds=HURRICANE_POLL_SECONDS)
+async def poll_hurricane_centers() -> None:
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for center_id, config in HURRICANE_FEEDS.items():
+            for basin, url in config["feeds"]:
+                try:
+                    entries = await fetch_hurricane_feed(session, url)
+                    log.info("%s %s feed returned %d bulletins", center_id, basin, len(entries))
+                    for entry in entries:
+                        await deliver_hurricane_bulletin(center_id, basin, entry)
+                except Exception:
+                    log.exception("Hurricane bulletin polling failed for %s (%s)", center_id, basin)
+
+
+@poll_hurricane_centers.before_loop
+async def before_hurricane_poll() -> None:
+    await bot.wait_until_ready()
+
+
 def atom_text(entry: ET.Element, tag: str) -> str:
     node = entry.find(f"atom:{tag}", ATOM_NS)
     return " ".join("".join(node.itertext()).split()) if node is not None else ""
@@ -458,10 +578,18 @@ async def on_ready() -> None:
             log.exception("Cannot finish tsunami channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
         except Exception:
             log.exception("Tsunami alert-channel setup failed in %s", guild.name)
+        try:
+            await ensure_hurricane_channels(guild)
+        except discord.Forbidden:
+            log.exception("Cannot finish hurricane channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
+        except Exception:
+            log.exception("Hurricane bulletin-channel setup failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
     if not poll_tsunami_centers.is_running():
         poll_tsunami_centers.start()
+    if not poll_hurricane_centers.is_running():
+        poll_hurricane_centers.start()
 
 
 def directory_pages() -> list[str]:
@@ -675,9 +803,12 @@ async def test_delivery(interaction: discord.Interaction) -> None:
     )
     ntwc_channel = discord.utils.get(guild.text_channels, name="ntwc-alerts")
     ptwc_channel = discord.utils.get(guild.text_channels, name="ptwc-alerts")
+    nhc_channel = discord.utils.get(guild.text_channels, name="nhc-bulletins")
+    cphc_channel = discord.utils.get(guild.text_channels, name="cphc-bulletins")
     results: list[str] = []
 
-    for label, channel in (("WFO", wfo_channel), ("NTWC", ntwc_channel), ("PTWC", ptwc_channel)):
+    for label, channel in (("WFO", wfo_channel), ("NTWC", ntwc_channel), ("PTWC", ptwc_channel),
+                           ("NHC", nhc_channel), ("CPHC", cphc_channel)):
         if channel is None:
             results.append(f"{label}: channel not found")
             continue
