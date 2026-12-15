@@ -509,6 +509,10 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
         color=discord.Color.red() if "warning" in event.casefold() else discord.Color.orange(),
         url=props.get("web") or feature.get("id"))
     embed.add_field(name="Office", value=f"{office_id} — {OFFICES[office_id]['name']}", inline=False)
+    affected_areas = " ".join(str(props.get("areaDesc") or "").split()) or "Not specified by the National Weather Service."
+    if len(affected_areas) > 1024:
+        affected_areas = affected_areas[:1021].rsplit(" ", 1)[0] + "..."
+    embed.add_field(name="Counties / Parishes Affected", value=affected_areas, inline=False)
     embed.add_field(name="Severity", value=props.get("severity") or "Unknown", inline=True)
     embed.add_field(name="Urgency", value=props.get("urgency") or "Unknown", inline=True)
     embed.add_field(name="Certainty", value=props.get("certainty") or "Unknown", inline=True)
