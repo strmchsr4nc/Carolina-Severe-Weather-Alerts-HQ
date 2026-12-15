@@ -365,6 +365,11 @@ async def before_poll() -> None:
 @bot.event
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
+    try:
+        synced = await bot.tree.sync()
+        log.info("Synchronized %d Discord application commands", len(synced))
+    except Exception:
+        log.exception("Could not synchronize Discord application commands")
     timeout = aiohttp.ClientTimeout(total=90)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
