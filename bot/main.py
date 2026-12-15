@@ -250,7 +250,6 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                         log.exception("Could not configure bot/member access for #%s under %s", target, category_name)
 
 
-
 async def ensure_tsunami_channels(guild: discord.Guild) -> None:
     category_name = "TSUNAMI WARNING CENTERS"
     category = discord.utils.get(guild.categories, name=category_name)
@@ -370,8 +369,6 @@ async def deliver_hurricane_bulletin(center_id: str, basin: str, entry: dict[str
     for channel in channels:
         try:
             await channel.send(embed=embed)
-            for product_message in product_messages:
-                await channel.send(product_message)
             delivered += 1
         except discord.Forbidden:
             log.exception("Cannot post hurricane bulletin in #%s", channel.name)
@@ -497,8 +494,7 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
     if not alert_id or was_posted(alert_id):
         return
     office_id = office_from_alert(props)
-    if not office_id:
-        return
+    if not office_id:        return
     channels = await channels_for_office(office_id)
     if not channels:
         log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
@@ -747,8 +743,7 @@ async def verify_wfo(interaction: discord.Interaction) -> None:
         lines.append("\n**Tsunami channels**")
         lines.extend(tsunami_lines)
     report = "\n".join(lines)
-    chunks = [report[i:i + 1850] for i in range(0, len(report), 1850)]
-    await interaction.response.send_message(chunks[0], ephemeral=True)
+    chunks = [report[i:i + 1850] for i in range(0, len(report), 1850)]    await interaction.response.send_message(chunks[0], ephemeral=True)
     for chunk in chunks[1:]:
         await interaction.followup.send(chunk, ephemeral=True)
 
