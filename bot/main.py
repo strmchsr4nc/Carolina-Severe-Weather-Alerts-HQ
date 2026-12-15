@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import os
-import re
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
@@ -90,6 +89,25 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
 
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
+setup_lock = asyncio.Lock()
+CATEGORY_NAME = "NWS OFFICE ALERTS"
+
+async def ensure_server_layout(guild: discord.Guild) -> None:
+    """Create the WFO category and channels idempotently at bot startup."""
+    async with setup_lock:
+        category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
+        if category is None:
+            category = await guild.create_category(CATEGORY_NAME, reason="Automatic setup for Carolina Severe Weather Alerts HQ")
+            log.info("Created category %s in %s", CATEGORY_NAME, guild.name)
+        for office_id, info in OFFICES.items():
+            slug = channel_slug(office_id)
+            channel = discord.utils.get(guild.text_channels, name=slug)
+            if channel is None:
+                await guild.create_text_channel(slug, category=category, topic=f"NWS alerts issued by {office_id} — {info[\"name\"]}", reason="Automatic NWS office channel setup")
+                log.info("Created #%s in %s", slug, guild.name)
+            elif channel.category_id != category.id:
+                await channel.edit(category=category, reason="Place WFO channel in NWS OFFICE ALERTS")
+                log.info("Moved #%s into %s", slug, CATEGORY_NAME)
 setup_lock = asyncio.Lock()
 CATEGORY_NAME = "NWS OFFICE ALERTS"
 
