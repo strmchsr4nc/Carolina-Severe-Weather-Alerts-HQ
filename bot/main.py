@@ -370,6 +370,8 @@ async def deliver_hurricane_bulletin(center_id: str, basin: str, entry: dict[str
     for channel in channels:
         try:
             await channel.send(embed=embed)
+            for product_message in product_messages:
+                await channel.send(product_message)
             delivered += 1
         except discord.Forbidden:
             log.exception("Cannot post hurricane bulletin in #%s", channel.name)
@@ -502,11 +504,13 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
         log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
         return
     event = props.get("event") or "NWS Alert"
-    description = props.get("headline") or props.get("description") or "No additional details supplied."
-    if len(description) > 3900:
-        description = description[:3897] + "..."
-    embed = discord.Embed(title=f"{event} — {office_id}", description=description,
-        color=discord.Color.red() if "warning" in event.casefold() else discord.Color.orange(),
+    event_folded = event.casefold()
+    is_warning_or_watch = "warning" in event_folded or "watch" in event_folded
+    headline = props.get("headline") or event
+    if len(headline) > 3900:
+        headline = headline[:3897] + "..."
+    embed = discord.Embed(title=f"{event} — {office_id}", description=headline,
+        color=discord.Color.red() if "warning" in event_folded else discord.Color.orange(),
         url=props.get("web") or feature.get("id"))
     embed.add_field(name="Office", value=f"{office_id} — {OFFICES[office_id]['name']}", inline=False)
     affected_areas = " ".join(str(props.get("areaDesc") or "").split()) or "Not specified by the National Weather Service."
@@ -520,6 +524,40 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
     embed.add_field(name="Expires", value=iso(props.get("expires")), inline=True)
     embed.add_field(name="Status", value=props.get("status") or "Unknown", inline=True)
     embed.set_footer(text="Carolina Severe Weather Alerts HQ • National Weather Service")
+
+    # Warning and Watch alerts carry the full official NWS product text.
+    # Send it as follow-up messages so Discord's 2,000-character message
+    # limit never forces us to truncate the product.
+    product_messages: list[str] = []
+    if is_warning_or_watch:
+        product_parts = []
+        official_description = str(props.get("description") or "").strip()
+        official_instruction = str(props.get("instruction") or "").strip()
+        if official_description:
+            product_parts.append("**NWS Product Description**\n" + official_description)
+        if official_instruction:
+            product_parts.append("**NWS Instructions**\n" + official_instruction)
+        full_product = "\n\n".join(product_parts) or "The NWS feed did not provide description or instruction text."
+        prefix = "**FULL NATIONAL WEATHER SERVICE PRODUCT TEXT**\n"
+        limit = 1850 - len(prefix)
+        chunks = []
+        while full_product:
+            if len(full_product) <= limit:
+                chunks.append(full_product)
+                break
+            split_at = full_product.rfind("\n", 0, limit)
+            if split_at < limit // 2:
+                split_at = full_product.rfind(" ", 0, limit)
+            if split_at < limit // 2:
+                split_at = limit
+            chunks.append(full_product[:split_at])
+            full_product = full_product[split_at:].lstrip()
+        total = len(chunks)
+        product_messages = [
+            prefix + (f"Part {index}/{total}\n" if total > 1 else "") + chunk
+            for index, chunk in enumerate(chunks, start=1)
+        ]
+
     delivered = 0
     for channel in channels:
         try:
