@@ -19,7 +19,8 @@ DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/alerts.sqlite3")
-OFFICES = {
+GIS_BASE = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/FeatureServer"
+OFFICES: dict[str, dict[str, Any]] = {
     "KRAH": {"name": "Raleigh, NC", "aliases": ["raleigh"]},
     "KGSP": {"name": "Greenville-Spartanburg, SC", "aliases": ["greenville-spartanburg", "greenville spartanburg"]},
     "KCAE": {"name": "Columbia, SC", "aliases": ["columbia"]},
@@ -37,8 +38,20 @@ OFFICES = {
     "KMEG": {"name": "Memphis, TN", "aliases": ["memphis"]},
     "KFFC": {"name": "Peachtree City/Atlanta, GA", "aliases": ["peachtree city", "atlanta"]},
 }
-
-CATEGORY_NAME = "NWS OFFICE ALERTS"
+OFFICE_STATES: dict[str, set[str]] = {}
+STATE_NAMES = {
+    "AL":"Alabama","AK":"Alaska","AZ":"Arizona","AR":"Arkansas","CA":"California","CO":"Colorado",
+    "CT":"Connecticut","DE":"Delaware","FL":"Florida","GA":"Georgia","HI":"Hawaii","ID":"Idaho",
+    "IL":"Illinois","IN":"Indiana","IA":"Iowa","KS":"Kansas","KY":"Kentucky","LA":"Louisiana",
+    "ME":"Maine","MD":"Maryland","MA":"Massachusetts","MI":"Michigan","MN":"Minnesota",
+    "MS":"Mississippi","MO":"Missouri","MT":"Montana","NE":"Nebraska","NV":"Nevada",
+    "NH":"New Hampshire","NJ":"New Jersey","NM":"New Mexico","NY":"New York","NC":"North Carolina",
+    "ND":"North Dakota","OH":"Ohio","OK":"Oklahoma","OR":"Oregon","PA":"Pennsylvania",
+    "RI":"Rhode Island","SC":"South Carolina","SD":"South Dakota","TN":"Tennessee","TX":"Texas",
+    "UT":"Utah","VT":"Vermont","VA":"Virginia","WA":"Washington","WV":"West Virginia",
+    "WI":"Wisconsin","WY":"Wyoming","DC":"District of Columbia","PR":"Puerto Rico",
+    "GU":"Guam","AS":"American Samoa","MP":"Northern Mariana Islands","VI":"U.S. Virgin Islands"
+}
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 setup_lock = asyncio.Lock()
@@ -48,46 +61,72 @@ def init_db() -> None:
     os.makedirs(os.path.dirname(DATABASE_PATH) or ".", exist_ok=True)
     with sqlite3.connect(DATABASE_PATH) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS posted_alerts (
-            alert_id TEXT PRIMARY KEY,
-            office_id TEXT NOT NULL,
-            status TEXT NOT NULL,
-            last_seen TEXT NOT NULL
+            alert_id TEXT PRIMARY KEY, office_id TEXT NOT NULL, status TEXT NOT NULL, last_seen TEXT NOT NULL
         )""")
 
 
+async def gis_features(session: aiohttp.ClientSession, layer: int, fields: str) -> list[dict[str, Any]]:
+    url = f"{GIS_BASE}/{layer}/query"
+    features: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        params = {
+            "where": "1=1", "outFields": fields, "returnGeometry": "false",
+            "resultRecordCount": "2000", "resultOffset": str(offset), "f": "json"
+        }
+        async with session.get(url, params=params) as response:
+            response.raise_for_status()
+            payload = await response.json()
+        batch = payload.get("features", [])
+        features.extend(item.get("attributes", {}) for item in batch)
+        if not payload.get("exceededTransferLimit") and len(batch) < 2000:
+            break
+        if not batch:
+            break
+        offset += len(batch)
+    return features
+
+
+async def load_nws_coverage(session: aiohttp.ClientSession) -> None:
+    """Build WFO-to-state coverage from NOAA CWA and public forecast-zone GIS layers."""
+    office_rows = await gis_features(session, 1, "cwa,fullstaid,citystate,city,state,st")
+    zone_rows = await gis_features(session, 8, "state,cwa")
+    cwa_to_office: dict[str, str] = {}
+    for row in office_rows:
+        cwa = str(row.get("cwa") or "").strip().upper()
+        office_id = str(row.get("fullstaid") or "").strip().upper()
+        if cwa and office_id:
+            cwa_to_office[cwa[:3]] = office_id
+            OFFICES[office_id] = {
+                "name": str(row.get("citystate") or row.get("city") or cwa).strip(),
+                "aliases": [str(row.get("city") or "").strip().casefold()]
+            }
+    OFFICE_STATES.clear()
+    for row in zone_rows:
+        cwa = str(row.get("cwa") or "").strip().upper()[:3]
+        state = str(row.get("state") or "").strip().upper()
+        office_id = cwa_to_office.get(cwa)
+        if office_id and state in STATE_NAMES:
+            OFFICE_STATES.setdefault(office_id, set()).add(state)
+    log.info("Loaded NOAA coverage for %d WFOs across %d state/territory categories",
+             len(OFFICE_STATES), len({s for states in OFFICE_STATES.values() for s in states}))
+
+
 def office_from_alert(props: dict[str, Any]) -> str | None:
-    """Resolve the issuing WFO from NWS sender metadata; never infer from affected state."""
-    values = [props.get("senderName"), props.get("sender"), props.get("issuingOffice")]
-    sender = " ".join(str(value) for value in values if value).strip()
+    sender = " ".join(str(v) for v in (props.get("senderName"), props.get("sender"), props.get("issuingOffice")) if v)
     folded = sender.casefold()
     for office_id in OFFICES:
         if office_id.casefold() in folded:
             return office_id
     for office_id, info in OFFICES.items():
-        if any(alias.casefold() in folded for alias in info["aliases"]):
+        if any(alias and alias in folded for alias in info.get("aliases", [])):
             return office_id
-
-    sender_name = str(props.get("senderName") or props.get("issuingOffice") or "").strip()
-    if not sender_name:
-        return None
-    label = sender_name
-    for prefix in ("National Weather Service", "NWS"):
-        if label.casefold().startswith(prefix.casefold()):
-            label = label[len(prefix):].strip(" :-")
-            break
-    slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
-    if not slug:
-        return None
-    office_key = f"WFO-{slug}"
-    OFFICES.setdefault(office_key, {"name": label, "aliases": []})
-    return office_key
+    log.warning("Unmapped NWS sender metadata=%r event=%r", sender, props.get("event"))
+    return None
 
 
 def channel_slug(office_id: str) -> str:
-    """Return descriptive channel names such as wfo-gray-me."""
-    info = OFFICES.get(office_id, {})
-    label = str(info.get("name") or office_id)
-    label = re.sub(r"^National Weather Service\s+", "", label, flags=re.IGNORECASE)
+    label = str(OFFICES.get(office_id, {}).get("name") or office_id)
     slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
     return f"wfo-{slug or office_id.lower()}"[:100]
 
@@ -96,8 +135,7 @@ def iso(value: str | None) -> str:
     if not value:
         return "Not specified"
     try:
-        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     except ValueError:
         return value
 
@@ -109,88 +147,51 @@ def was_posted(alert_id: str) -> bool:
 
 def mark_posted(alert_id: str, office_id: str, status: str) -> None:
     with sqlite3.connect(DATABASE_PATH) as db:
-        db.execute("""INSERT INTO posted_alerts(alert_id, office_id, status, last_seen)
-                      VALUES(?,?,?,?)
-                      ON CONFLICT(alert_id) DO UPDATE SET status=excluded.status,
-                      last_seen=excluded.last_seen""",
-                   (alert_id, office_id, status, datetime.now(timezone.utc).isoformat()))
+        db.execute("""INSERT INTO posted_alerts(alert_id,office_id,status,last_seen) VALUES(?,?,?,?)
+          ON CONFLICT(alert_id) DO UPDATE SET status=excluded.status,last_seen=excluded.last_seen""",
+          (alert_id, office_id, status, datetime.now(timezone.utc).isoformat()))
 
 
 async def ensure_server_layout(guild: discord.Guild) -> None:
-    """Create WFO channels and rename legacy ID-only channels in place."""
+    """Create state categories and a copy of each WFO channel in every served state."""
     async with setup_lock:
-        category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
-        if category is None:
-            category = await guild.create_category(
-                CATEGORY_NAME,
-                reason="Automatic setup for Carolina Severe Weather Alerts HQ",
-            )
-            log.info("Created category %s in %s", CATEGORY_NAME, guild.name)
-        for office_id, info in OFFICES.items():
-            target_name = channel_slug(office_id)
-            channel = discord.utils.get(guild.text_channels, name=target_name)
-            if channel is None:
-                channel = discord.utils.get(guild.text_channels, name=office_id.lower())
-                if channel is not None:
-                    await channel.edit(
-                        name=target_name,
-                        category=category,
-                        topic=f"NWS alerts issued by {office_id} — {info['name']}",
-                        reason="Rename legacy WFO channel to descriptive office format",
-                    )
-                    log.info("Renamed legacy #%s to #%s", office_id.lower(), target_name)
-                    continue
-                await guild.create_text_channel(
-                    target_name,
-                    category=category,
-                    topic=f"NWS alerts issued by {office_id} — {info['name']}",
-                    reason="Automatic setup for NWS office channel",
-                )
-                log.info("Created #%s in %s", target_name, guild.name)
-            else:
-                updates = {}
-                if channel.category_id != category.id:
-                    updates["category"] = category
-                topic = f"NWS alerts issued by {office_id} — {info['name']}"
-                if channel.topic != topic:
-                    updates["topic"] = topic
-                if updates:
-                    await channel.edit(**updates, reason="Update WFO channel configuration")
+        for office_id, states in OFFICE_STATES.items():
+            for state in sorted(states):
+                category_name = STATE_NAMES[state].upper()
+                category = discord.utils.get(guild.categories, name=category_name)
+                if category is None:
+                    category = await guild.create_category(category_name, reason="Organize NWS offices by official forecast coverage")
+                    log.info("Created state category %s", category_name)
+                target = channel_slug(office_id)
+                channel = next((c for c in guild.text_channels if c.name == target and c.category_id == category.id), None)
+                if channel is None:
+                    # Reuse and rename the old ID-only channel once, then create state-specific copies.
+                    legacy = discord.utils.get(guild.text_channels, name=office_id.lower())
+                    if legacy and legacy.category_id is None:
+                        await legacy.edit(name=target, category=category,
+                            topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}")
+                        channel = legacy
+                    else:
+                        channel = await guild.create_text_channel(
+                            target, category=category,
+                            topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
+                            reason=f"WFO coverage channel for {STATE_NAMES[state]}")
+                    log.info("Ensured #%s under %s", target, category_name)
 
 
 async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
-    """Fetch the complete nationwide active-alert collection."""
     url = "https://api.weather.gov/alerts/active"
     async with session.get(url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as response:
         response.raise_for_status()
         return (await response.json()).get("features", [])
 
 
-async def ensure_office_channel(office_id: str) -> discord.TextChannel | None:
-    """Find or create a channel for a newly encountered WFO sender."""
-    target_name = channel_slug(office_id)
-    channel = discord.utils.get(bot.get_all_channels(), name=target_name)
-    if channel is not None:
-        return channel
-    info = OFFICES.get(office_id)
-    if not info:
-        return None
-    for guild in bot.guilds:
-        category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
-        if category is None:
-            category = await guild.create_category(CATEGORY_NAME, reason="Nationwide WFO alert setup")
-        try:
-            channel = await guild.create_text_channel(
-                target_name,
-                category=category,
-                topic=f"NWS alerts issued by {office_id} — {info['name']}",
-                reason="Automatic channel creation for nationwide NWS office coverage",
-            )
-            log.info("Created nationwide WFO channel #%s for %s", channel.name, info["name"])
-            return channel
-        except discord.Forbidden:
-            log.exception("Cannot create WFO channel for %s in %s", office_id, guild.name)
-    return None
+async def channels_for_office(office_id: str) -> list[discord.TextChannel]:
+    target = channel_slug(office_id)
+    state_categories = {STATE_NAMES[s].upper() for s in OFFICE_STATES.get(office_id, set())}
+    return [c for c in bot.get_all_channels()
+            if isinstance(c, discord.TextChannel) and c.name == target
+            and c.category and c.category.name in state_categories]
 
 
 async def deliver_alert(feature: dict[str, Any]) -> None:
@@ -200,21 +201,18 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
         return
     office_id = office_from_alert(props)
     if not office_id:
-        log.warning("Unmapped NWS sender metadata=%r event=%r; not routing by affected state",
-                    {key: props.get(key) for key in ("senderName", "sender", "issuingOffice")}, props.get("event"))
         return
-    channel = await ensure_office_channel(office_id)
-    if channel is None:
-        log.warning("Missing Discord channel #%s for %s", channel_slug(office_id), office_id)
+    channels = await channels_for_office(office_id)
+    if not channels:
+        log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
         return
-
     event = props.get("event") or "NWS Alert"
     description = props.get("headline") or props.get("description") or "No additional details supplied."
     if len(description) > 3900:
         description = description[:3897] + "..."
-    color = discord.Color.red() if "warning" in event.casefold() else discord.Color.orange()
-    embed = discord.Embed(title=f"{event} — {office_id}", description=description, color=color,
-                          url=props.get("web") or feature.get("id"))
+    embed = discord.Embed(title=f"{event} — {office_id}", description=description,
+        color=discord.Color.red() if "warning" in event.casefold() else discord.Color.orange(),
+        url=props.get("web") or feature.get("id"))
     embed.add_field(name="Office", value=f"{office_id} — {OFFICES[office_id]['name']}", inline=False)
     embed.add_field(name="Severity", value=props.get("severity") or "Unknown", inline=True)
     embed.add_field(name="Urgency", value=props.get("urgency") or "Unknown", inline=True)
@@ -223,17 +221,26 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
     embed.add_field(name="Expires", value=iso(props.get("expires")), inline=True)
     embed.add_field(name="Status", value=props.get("status") or "Unknown", inline=True)
     embed.set_footer(text="Carolina Severe Weather Alerts HQ • National Weather Service")
-    await channel.send(embed=embed)
-    mark_posted(alert_id, office_id, props.get("messageType") or "Alert")
-    log.info("Posted %s from %s to #%s", event, office_id, channel.name)
+    delivered = 0
+    for channel in channels:
+        try:
+            await channel.send(embed=embed)
+            delivered += 1
+        except discord.Forbidden:
+            log.exception("Cannot post alert in #%s", channel.name)
+    if delivered:
+        mark_posted(alert_id, office_id, props.get("messageType") or "Alert")
+        log.info("Posted %s from %s to %d state channel copies", event, office_id, delivered)
 
 
 @tasks.loop(seconds=POLL_SECONDS)
 async def poll_nws() -> None:
-    timeout = aiohttp.ClientTimeout(total=45)
+    timeout = aiohttp.ClientTimeout(total=60)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
-            for feature in await fetch_active_alerts(session):
+            alerts = await fetch_active_alerts(session)
+            log.info("NWS active feed returned %d alerts", len(alerts))
+            for feature in alerts:
                 await deliver_alert(feature)
         except Exception:
             log.exception("Nationwide NWS active-alert polling failed")
@@ -247,21 +254,28 @@ async def before_poll() -> None:
 @bot.event
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            await load_nws_coverage(session)
+        except Exception:
+            log.exception("Could not load official NOAA WFO/state coverage; channel setup skipped")
+            return
     for guild in bot.guilds:
         try:
             await ensure_server_layout(guild)
         except discord.Forbidden:
             log.exception("Cannot create channels in %s. Grant Manage Channels permission.", guild.name)
         except Exception:
-            log.exception("Automatic channel setup failed in %s", guild.name)
+            log.exception("Automatic state/WFO channel setup failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
 
 
 @bot.command(name="offices")
 async def offices(ctx: commands.Context) -> None:
-    lines = [f"`{code}` — {info['name']} → `#{channel_slug(code)}`" for code, info in OFFICES.items()]
-    await ctx.reply("**Configured NWS offices**\\n" + "\\n".join(lines), mention_author=False)
+    lines = [f"`{code}` — {info['name']} → `#{channel_slug(code)}` — {', '.join(STATE_NAMES[s] for s in sorted(OFFICE_STATES.get(code, set())))}" for code, info in OFFICES.items()]
+    await ctx.reply("**Configured NWS offices and state coverage**\n" + "\n".join(lines), mention_author=False)
 
 
 if __name__ == "__main__":
