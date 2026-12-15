@@ -69,7 +69,10 @@ ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
 SPC_BASE = "https://mapservices.weather.noaa.gov/vector/rest/services/outlooks/SPC_wx_outlks/FeatureServer"
 SPC_CHANNEL = "spc-outlooks"
+SPC_MCD_CHANNEL = "spc-mesoscale-discussions"
 SPC_POLL_SECONDS = max(300, int(os.getenv("SPC_POLL_SECONDS", "900")))
+SPC_MCD_POLL_SECONDS = max(60, int(os.getenv("SPC_MCD_POLL_SECONDS", "180")))
+SPC_MCD_FEED = "https://www.spc.noaa.gov/products/spcmdrss.xml"
 SPC_LAYERS = {
     "Day 1": [(1, "Categorical"), (3, "Tornado probability"), (5, "Hail probability"), (7, "Wind probability")],
     "Day 2": [(9, "Categorical"), (11, "Tornado probability"), (13, "Hail probability"), (15, "Wind probability")],
@@ -476,6 +479,17 @@ async def ensure_spc_channel(guild: discord.Guild) -> None:
         await channel.edit(category=category, reason="Organize SPC outlook feed")
     await make_alert_channel_read_only(channel)
     await make_bot_can_post(channel)
+    mcd_channel = discord.utils.get(guild.text_channels, name=SPC_MCD_CHANNEL)
+    if mcd_channel is None:
+        mcd_channel = await guild.create_text_channel(
+            SPC_MCD_CHANNEL, category=category,
+            topic="Official NOAA/NWS Storm Prediction Center Mesoscale Discussions (MCDs), including severe-weather watch-potential discussions.",
+            reason="Official SPC mesoscale discussion feed")
+    elif mcd_channel.category_id != category.id:
+        await mcd_channel.edit(category=category, reason="Organize SPC mesoscale discussion feed")
+    await make_alert_channel_read_only(mcd_channel)
+    await make_bot_can_post(mcd_channel)
+    log.info("Configured SPC mesoscale discussion channel #%s", SPC_MCD_CHANNEL)
 
 
 async def fetch_spc_layer(session: aiohttp.ClientSession, layer_id: int) -> list[dict[str, Any]]:
@@ -552,6 +566,56 @@ async def poll_spc_outlooks() -> None:
             if delivered:
                 mark_posted(signature, "SPC", day)
                 log.info("Posted SPC %s outlook to %d channel(s); cities=%s", day, delivered, city_text)
+
+
+async def poll_spc_mesoscale_discussions() -> None:
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            entries = await fetch_hurricane_feed(session, SPC_MCD_FEED)
+            log.info("SPC mesoscale discussion feed returned %d entries", len(entries))
+            channels = [ch for guild in bot.guilds for ch in guild.text_channels if ch.name == SPC_MCD_CHANNEL]
+            if not channels:
+                log.warning("No Discord channel found for SPC mesoscale discussions")
+                return
+            for entry in entries:
+                entry_id = entry.get("id") or entry.get("url") or entry.get("title")
+                alert_id = f"spc-mcd:{entry_id}"
+                if not entry_id or was_posted(alert_id):
+                    continue
+                title = entry.get("title") or "SPC Mesoscale Discussion"
+                summary = entry.get("summary") or "Open the official SPC discussion for the full text and affected area."
+                summary = summary[:3900] + ("..." if len(summary) > 3900 else "")
+                embed = discord.Embed(
+                    title=title[:256], description=summary,
+                    color=discord.Color.orange(), url=entry.get("url") or "https://www.spc.noaa.gov/products/md/",
+                    timestamp=datetime.now(timezone.utc))
+                if entry.get("updated"):
+                    embed.add_field(name="Issued / Updated", value=entry["updated"][:100], inline=False)
+                embed.add_field(name="Official source", value="[SPC Mesoscale Discussions](https://www.spc.noaa.gov/products/md/)", inline=False)
+                embed.set_footer(text="NOAA/NWS Storm Prediction Center • Mesoscale Discussion; not a watch or warning")
+                delivered = 0
+                for channel in channels:
+                    try:
+                        await channel.send(embed=embed)
+                        delivered += 1
+                    except discord.Forbidden:
+                        log.exception("Cannot post SPC mesoscale discussion in #%s", channel.name)
+                if delivered:
+                    mark_posted(alert_id, "SPC", "Mesoscale Discussion")
+                    log.info("Posted SPC mesoscale discussion to %d channel(s): %s", delivered, title)
+        except Exception:
+            log.exception("SPC mesoscale discussion polling failed")
+
+
+@tasks.loop(seconds=SPC_MCD_POLL_SECONDS)
+async def poll_spc_mcd() -> None:
+    await poll_spc_mesoscale_discussions()
+
+
+@poll_spc_mcd.before_loop
+async def before_spc_mcd_poll() -> None:
+    await bot.wait_until_ready()
 
 
 @tasks.loop(seconds=SPC_POLL_SECONDS)
@@ -916,6 +980,8 @@ async def on_ready() -> None:
         poll_hurricane_centers.start()
     if not poll_spc.is_running():
         poll_spc.start()
+    if not poll_spc_mcd.is_running():
+        poll_spc_mcd.start()
 
 
 def directory_pages() -> list[str]:
