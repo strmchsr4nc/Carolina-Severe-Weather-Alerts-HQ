@@ -1029,33 +1029,13 @@ async def on_ready() -> None:
         except Exception:
             log.exception("WFO alert-channel setup failed in %s", guild.name)
         try:
-            await ensure_tsunami_channels(guild)
+            await remove_optional_alert_channels(guild)
         except discord.Forbidden:
-            log.exception("Cannot finish tsunami channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
+            log.exception("Cannot remove optional alert channels in %s; bot needs Manage Channels.", guild.name)
         except Exception:
-            log.exception("Tsunami alert-channel setup failed in %s", guild.name)
-        try:
-            await ensure_hurricane_channels(guild)
-        except discord.Forbidden:
-            log.exception("Cannot finish hurricane channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
-        except Exception:
-            log.exception("Hurricane bulletin-channel setup failed in %s", guild.name)
-        try:
-            await ensure_spc_channel(guild)
-        except discord.Forbidden:
-            log.exception("Cannot configure SPC outlook channel in %s. Grant Manage Channels and Manage Roles.", guild.name)
-        except Exception:
-            log.exception("SPC outlook channel setup failed in %s", guild.name)
+            log.exception("Optional alert-channel removal failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
-    if not poll_tsunami_centers.is_running():
-        poll_tsunami_centers.start()
-    if not poll_hurricane_centers.is_running():
-        poll_hurricane_centers.start()
-    if not poll_spc.is_running():
-        poll_spc.start()
-    if not poll_spc_mcd.is_running():
-        poll_spc_mcd.start()
 
 
 def directory_pages() -> list[str]:
@@ -1070,7 +1050,6 @@ def directory_pages() -> list[str]:
             continue
         category = STATE_NAMES[state_code].upper()
         sections.append(category + "\n" + "\n".join(f"• #{channel_slug(office_id)}" for office_id in office_ids))
-    sections.append("TSUNAMI WARNING CENTERS\n• #ntwc-alerts\n• #ptwc-alerts")
     pages: list[str] = []
     current = ""
     for section in sections:
