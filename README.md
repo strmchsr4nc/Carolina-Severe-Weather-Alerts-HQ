@@ -7,7 +7,7 @@ North Carolina, South Carolina, Virginia, Kentucky, Tennessee, and Georgia.
 
 ## Office channels
 
-Discord text-channel names are conventionally lowercase, so create the channels with the slugs below. The uppercase WFO code and office name are the display labels used in documentation and alert embeds.
+Discord text-channel names are conventionally lowercase, the bot creates these slugs automatically. The uppercase WFO code and office name are the display labels used in documentation and alert embeds.
 
 | Display label | Discord channel |
 |---|---|
@@ -33,8 +33,8 @@ Only office channels are used; there are no regional alert channels.
 ## Setup
 
 1. Create a Discord application and bot in the Discord Developer Portal.
-2. Enable the bot and invite it to your server with `View Channels`, `Send Messages`, and `Embed Links` permissions. Message Content Intent is not required for the alert pipeline.
-3. Create the office channels listed above.
+2. Enable the bot and invite it to your server with `Manage Channels`, `View Channels`, `Send Messages`, and `Embed Links` permissions. Message Content Intent is not required for the alert pipeline.
+3. On startup, the bot automatically creates the `NWS OFFICE ALERTS` category and all configured WFO channels. Existing matching channels are reused; no regional channels are created.
 4. Copy `.env.example` to `.env`, then set `DISCORD_TOKEN` and a real contact in `NWS_USER_AGENT`.
 5. Run locally:
 
