@@ -167,9 +167,10 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                 if channel is None:
                     # Reuse and rename the old ID-only channel once, then create state-specific copies.
                     legacy = discord.utils.get(guild.text_channels, name=office_id.lower())
-                    if legacy and legacy.category_id is None:
+                    if legacy:
                         await legacy.edit(name=target, category=category,
-                            topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}")
+                            topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
+                            reason="Convert existing WFO channel into state-organized channel")
                         channel = legacy
                     else:
                         channel = await guild.create_text_channel(
