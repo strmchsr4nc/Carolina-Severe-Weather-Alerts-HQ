@@ -1,0 +1,8 @@
+services:
+  alerts-bot:
+    build: .
+    container_name: carolina-severe-weather-alerts-hq
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/app/data
