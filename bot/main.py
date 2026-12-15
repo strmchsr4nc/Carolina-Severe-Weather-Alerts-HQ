@@ -163,6 +163,24 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
           (alert_id, office_id, status, datetime.now(timezone.utc).isoformat()))
 
 
+async def make_alert_channel_read_only(channel: discord.TextChannel) -> None:
+    """Allow everyone to view alerts while preventing member posts and reactions."""
+    guild = channel.guild
+    overwrite = channel.overwrites_for(guild.default_role)
+    overwrite.view_channel = True
+    overwrite.read_message_history = True
+    overwrite.send_messages = False
+    overwrite.send_messages_in_threads = False
+    overwrite.create_public_threads = False
+    overwrite.create_private_threads = False
+    overwrite.add_reactions = False
+    await channel.set_permissions(
+        guild.default_role,
+        overwrite=overwrite,
+        reason="Keep official alert channels read-only for members",
+    )
+
+
 async def ensure_server_layout(guild: discord.Guild) -> None:
     """Create state categories and a copy of each WFO channel in every served state."""
     async with setup_lock:
@@ -192,6 +210,8 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                             topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
                             reason=f"WFO coverage channel for {STATE_NAMES[state]}")
                     log.info("Ensured #%s under %s", target, category_name)
+                if channel is not None:
+                    await make_alert_channel_read_only(channel)
 
 
 
@@ -201,17 +221,31 @@ async def ensure_tsunami_channels(guild: discord.Guild) -> None:
     if category is None:
         category = await guild.create_category(category_name, reason="Official NOAA tsunami center alerts")
         log.info("Created category %s", category_name)
+    category_overwrite = category.overwrites_for(guild.default_role)
+    category_overwrite.view_channel = True
+    category_overwrite.read_message_history = True
+    category_overwrite.send_messages = False
+    category_overwrite.send_messages_in_threads = False
+    category_overwrite.create_public_threads = False
+    category_overwrite.create_private_threads = False
+    category_overwrite.add_reactions = False
+    await category.set_permissions(
+        guild.default_role,
+        overwrite=category_overwrite,
+        reason="Keep tsunami alert category read-only for members",
+    )
     for center_id, config in TSUNAMI_FEEDS.items():
         channel_name = config["channel"]
         channel = discord.utils.get(guild.text_channels, name=channel_name)
         if channel is None:
-            await guild.create_text_channel(
+            channel = await guild.create_text_channel(
                 channel_name, category=category,
                 topic=f"Official {config['name']} messages from Tsunami.gov. Follow local emergency instructions.",
                 reason=f"Official {config['name']} alert channel")
             log.info("Created #%s for %s", channel_name, center_id)
         elif channel.category_id != category.id:
             await channel.edit(category=category, reason="Organize tsunami center alert channels")
+        await make_alert_channel_read_only(channel)
 
 
 def atom_text(entry: ET.Element, tag: str) -> str:
