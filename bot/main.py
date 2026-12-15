@@ -230,7 +230,6 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                 if channel is not None:
                     try:
                         await make_alert_channel_read_only(channel)
-        await make_bot_can_post(channel)
                         await make_bot_can_post(channel)
                     except discord.Forbidden:
                         log.error("Missing permission to configure bot/member access for #%s under %s", target, category_name)
