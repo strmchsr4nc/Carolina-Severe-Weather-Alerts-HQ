@@ -20,6 +20,10 @@ DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
 HURRICANE_POLL_SECONDS = max(60, int(os.getenv("HURRICANE_POLL_SECONDS", "300")))
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
+FACEBOOK_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID", "").strip()
+FACEBOOK_PAGE_ACCESS_TOKEN = os.getenv("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
+FACEBOOK_GRAPH_API_VERSION = os.getenv("FACEBOOK_GRAPH_API_VERSION", "v23.0").strip()
+FACEBOOK_ALERTS_ENABLED = os.getenv("FACEBOOK_ALERTS_ENABLED", "false").strip().lower() == "true"
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/alerts.sqlite3")
 GIS_BASE = "https://mapservices.weather.noaa.gov/static/rest/services/nws_reference_maps/nws_reference_map/FeatureServer"
 OFFICES: dict[str, dict[str, Any]] = {
@@ -76,6 +80,9 @@ def init_db() -> None:
     with sqlite3.connect(DATABASE_PATH) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS posted_alerts (
             alert_id TEXT PRIMARY KEY, office_id TEXT NOT NULL, status TEXT NOT NULL, last_seen TEXT NOT NULL
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS facebook_posts (
+            alert_id TEXT PRIMARY KEY, facebook_post_id TEXT NOT NULL, posted_at TEXT NOT NULL
         )""")
 
 
@@ -488,20 +495,110 @@ async def channels_for_office(office_id: str) -> list[discord.TextChannel]:
             and c.category and c.category.name in state_categories]
 
 
+TARGET_FACEBOOK_STATES = {
+    "VA": {"Virginia", "51", "051"},
+    "NC": {"North Carolina", "37", "037"},
+    "SC": {"South Carolina", "45", "045"},
+}
+
+
+def alert_affects_facebook_states(props: dict[str, Any]) -> bool:
+    """Match explicit state names, UGC zone prefixes, or SAME/FIPS county prefixes."""
+    area_desc = str(props.get("areaDesc") or "").casefold()
+    if any(name.casefold() in area_desc for code in ("VA", "NC", "SC")
+           for name in ({"VA": "Virginia", "NC": "North Carolina", "SC": "South Carolina"}[code],)):
+        return True
+
+    geocode = props.get("geocode") or {}
+    codes: list[str] = []
+    for key in ("UGC", "SAME"):
+        values = geocode.get(key) or []
+        if isinstance(values, str):
+            values = [values]
+        codes.extend(str(value).strip().upper() for value in values)
+    zones = props.get("affectedZones") or []
+    codes.extend(str(value).rstrip("/").split("/")[-1].upper() for value in zones)
+
+    for value in codes:
+        if value.startswith(("VA", "NC", "SC")):
+            return True
+        if value.startswith(("051", "037", "045")):
+            return True
+    return False
+
+
+async def post_facebook_alert(session: aiohttp.ClientSession, alert_id: str,
+                              props: dict[str, Any], event: str) -> bool:
+    if not FACEBOOK_ALERTS_ENABLED:
+        return False
+    if not FACEBOOK_PAGE_ID or not FACEBOOK_PAGE_ACCESS_TOKEN:
+        log.error("Facebook alerts are enabled but FACEBOOK_PAGE_ID or FACEBOOK_PAGE_ACCESS_TOKEN is missing")
+        return False
+    with sqlite3.connect(DATABASE_PATH) as db:
+        if db.execute("SELECT 1 FROM facebook_posts WHERE alert_id=?", (alert_id,)).fetchone():
+            return True
+
+    headline = str(props.get("headline") or event).strip()
+    areas = " ".join(str(props.get("areaDesc") or "Affected areas are listed in the official NWS alert.").split())
+    severity = str(props.get("severity") or "Not specified")
+    urgency = str(props.get("urgency") or "Not specified")
+    expires = iso(props.get("expires"))
+    official_url = str(props.get("web") or props.get("id") or "")
+    message = (
+        f"⚠️ NATIONAL WEATHER SERVICE {event.upper()}\n\n"
+        f"{headline}\n\n"
+        f"Affected areas: {areas}\n"
+        f"Severity: {severity} | Urgency: {urgency}\n"
+        f"Expires: {expires}\n\n"
+        "This is an automated supplemental alert from Carolina Severe Weather Alerts HQ. "
+        "Follow the official National Weather Service alert and local emergency instructions. "
+        "Do not rely on this social media post as your only source of warnings."
+    )
+    if len(message) > 60000:
+        message = message[:59997] + "..."
+    endpoint = f"https://graph.facebook.com/{FACEBOOK_GRAPH_API_VERSION}/{FACEBOOK_PAGE_ID}/feed"
+    payload = {"message": message, "access_token": FACEBOOK_PAGE_ACCESS_TOKEN}
+    if official_url.startswith("https://"):
+        payload["link"] = official_url
+    try:
+        async with session.post(endpoint, data=payload) as response:
+            result = await response.json(content_type=None)
+            if response.status >= 400 or not result.get("id"):
+                log.error("Facebook alert publish failed (HTTP %s): %s", response.status,
+                          result.get("error", {}).get("message", "No post ID returned"))
+                return False
+        with sqlite3.connect(DATABASE_PATH) as db:
+            db.execute("INSERT OR IGNORE INTO facebook_posts(alert_id,facebook_post_id,posted_at) VALUES(?,?,?)",
+                       (alert_id, str(result["id"]), datetime.now(timezone.utc).isoformat()))
+        log.info("Published NWS %s to configured Facebook Page (post id %s)", event, result["id"])
+        return True
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        log.exception("Facebook alert publishing request failed for NWS alert %s", alert_id)
+        return False
+
+
 async def deliver_alert(feature: dict[str, Any]) -> None:
     props = feature.get("properties") or {}
     alert_id = str(feature.get("id") or props.get("id") or "")
-    if not alert_id or was_posted(alert_id):
+    if not alert_id:
+        return
+    event = str(props.get("event") or "NWS Alert")
+    event_folded = event.casefold()
+    is_warning_or_watch = "warning" in event_folded or "watch" in event_folded
+    if is_warning_or_watch and alert_affects_facebook_states(props):
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with aiohttp.ClientSession(timeout=timeout) as facebook_session:
+            await post_facebook_alert(facebook_session, alert_id, props, event)
+
+    if was_posted(alert_id):
         return
     office_id = office_from_alert(props)
-    if not office_id:        return
+    if not office_id:
+        return
     channels = await channels_for_office(office_id)
     if not channels:
         log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
         return
-    event = props.get("event") or "NWS Alert"
-    event_folded = event.casefold()
-    is_warning_or_watch = "warning" in event_folded or "watch" in event_folded
     headline = props.get("headline") or event
     if len(headline) > 3900:
         headline = headline[:3897] + "..."
