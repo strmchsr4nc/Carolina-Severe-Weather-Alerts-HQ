@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
@@ -18,8 +19,6 @@ DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
 DATABASE_PATH = os.getenv("DATABASE_PATH", "data/alerts.sqlite3")
-STATES = ["NC", "SC", "VA", "KY", "TN", "GA"]
-
 OFFICES = {
     "KRAH": {"name": "Raleigh, NC", "aliases": ["raleigh"]},
     "KGSP": {"name": "Greenville-Spartanburg, SC", "aliases": ["greenville-spartanburg", "greenville spartanburg"]},
@@ -57,16 +56,32 @@ def init_db() -> None:
 
 
 def office_from_alert(props: dict[str, Any]) -> str | None:
-    """Resolve issuer from NWS sender metadata; case-insensitive, never guess by state."""
+    """Resolve the issuing WFO from NWS sender metadata; never infer from affected state."""
     values = [props.get("senderName"), props.get("sender"), props.get("issuingOffice")]
-    sender = " ".join(str(value) for value in values if value).casefold()
+    sender = " ".join(str(value) for value in values if value).strip()
+    folded = sender.casefold()
     for office_id in OFFICES:
-        if office_id.casefold() in sender:
+        if office_id.casefold() in folded:
             return office_id
     for office_id, info in OFFICES.items():
-        if any(alias.casefold() in sender for alias in info["aliases"]):
+        if any(alias.casefold() in folded for alias in info["aliases"]):
             return office_id
-    return None
+
+    # Nationwide fallback: NWS senderName identifies the issuing office.
+    sender_name = str(props.get("senderName") or props.get("issuingOffice") or "").strip()
+    if not sender_name:
+        return None
+    label = sender_name
+    for prefix in ("National Weather Service", "NWS"):
+        if label.casefold().startswith(prefix.casefold()):
+            label = label[len(prefix):].strip(" :-")
+            break
+    slug = re.sub(r"[^a-z0-9]+", "-", label.casefold()).strip("-")
+    if not slug:
+        return None
+    office_key = f"WFO-{slug}"
+    OFFICES.setdefault(office_key, {"name": sender_name, "aliases": []})
+    return office_key
 
 
 def channel_slug(office_id: str) -> str:
@@ -123,11 +138,47 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                 log.info("Moved #%s into %s", slug, CATEGORY_NAME)
 
 
-async def fetch_state_alerts(session: aiohttp.ClientSession, state: str) -> list[dict[str, Any]]:
-    url = f"https://api.weather.gov/alerts/active?area={state}"
+async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
+    """Fetch active alerts nationwide instead of polling selected states."""
+    url = "https://api.weather.gov/alerts/active?limit=500"
     async with session.get(url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as response:
         response.raise_for_status()
-        return (await response.json()).get("features", [])
+        payload = await response.json()
+        features = payload.get("features", [])
+        next_url = (payload.get("pagination") or {}).get("next")
+        while next_url:
+            async with session.get(next_url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as page:
+                page.raise_for_status()
+                payload = await page.json()
+                features.extend(payload.get("features", []))
+                next_url = (payload.get("pagination") or {}).get("next")
+        return features
+
+
+async def ensure_office_channel(office_id: str) -> discord.TextChannel | None:
+    """Find or create a channel for a newly encountered WFO sender."""
+    channel = discord.utils.get(bot.get_all_channels(), name=channel_slug(office_id))
+    if channel is not None:
+        return channel
+    info = OFFICES.get(office_id)
+    if not info:
+        return None
+    for guild in bot.guilds:
+        category = discord.utils.get(guild.categories, name=CATEGORY_NAME)
+        if category is None:
+            category = await guild.create_category(CATEGORY_NAME, reason="Nationwide WFO alert setup")
+        try:
+            channel = await guild.create_text_channel(
+                channel_slug(office_id),
+                category=category,
+                topic=f"NWS alerts issued by {office_id} — {info['name']}",
+                reason="Automatic channel creation for nationwide NWS office coverage",
+            )
+            log.info("Created nationwide WFO channel #%s for %s", channel.name, info["name"])
+            return channel
+        except discord.Forbidden:
+            log.exception("Cannot create WFO channel for %s in %s", office_id, guild.name)
+    return None
 
 
 async def deliver_alert(feature: dict[str, Any]) -> None:
@@ -140,7 +191,7 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
         log.warning("Unmapped NWS sender metadata=%r event=%r; not routing by affected state",
                     {key: props.get(key) for key in ("senderName", "sender", "issuingOffice")}, props.get("event"))
         return
-    channel = discord.utils.get(bot.get_all_channels(), name=channel_slug(office_id))
+    channel = await ensure_office_channel(office_id)
     if channel is None:
         log.warning("Missing Discord channel #%s for %s", channel_slug(office_id), office_id)
         return
@@ -167,15 +218,13 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
 
 @tasks.loop(seconds=POLL_SECONDS)
 async def poll_nws() -> None:
-    timeout = aiohttp.ClientTimeout(total=25)
+    timeout = aiohttp.ClientTimeout(total=45)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for state in STATES:
-            try:
-                for feature in await fetch_state_alerts(session, state):
-                    await deliver_alert(feature)
-            except Exception:
-                log.exception("NWS polling failed for %s", state)
-            await asyncio.sleep(0.5)
+        try:
+            for feature in await fetch_active_alerts(session):
+                await deliver_alert(feature)
+        except Exception:
+            log.exception("Nationwide NWS active-alert polling failed")
 
 
 @poll_nws.before_loop
