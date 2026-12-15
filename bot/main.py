@@ -163,6 +163,23 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
           (alert_id, office_id, status, datetime.now(timezone.utc).isoformat()))
 
 
+async def make_bot_can_post(channel: discord.TextChannel) -> None:
+    """Give only this bot member permission to publish embeds in alert channels."""
+    bot_member = channel.guild.me
+    if bot_member is None:
+        raise RuntimeError("Bot member is unavailable for this guild")
+    overwrite = channel.overwrites_for(bot_member)
+    overwrite.view_channel = True
+    overwrite.read_message_history = True
+    overwrite.send_messages = True
+    overwrite.embed_links = True
+    await channel.set_permissions(
+        bot_member,
+        overwrite=overwrite,
+        reason="Allow the alert bot to publish official feed messages while members remain read-only",
+    )
+
+
 async def make_alert_channel_read_only(channel: discord.TextChannel) -> None:
     """Allow everyone to view alerts while preventing member posts and reactions."""
     guild = channel.guild
@@ -213,10 +230,12 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                 if channel is not None:
                     try:
                         await make_alert_channel_read_only(channel)
+        await make_bot_can_post(channel)
+                        await make_bot_can_post(channel)
                     except discord.Forbidden:
-                        log.error("Missing permission to set read-only access for #%s under %s", target, category_name)
+                        log.error("Missing permission to configure bot/member access for #%s under %s", target, category_name)
                     except discord.HTTPException:
-                        log.exception("Could not set read-only access for #%s under %s", target, category_name)
+                        log.exception("Could not configure bot/member access for #%s under %s", target, category_name)
 
 
 
