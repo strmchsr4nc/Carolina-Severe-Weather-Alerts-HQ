@@ -634,6 +634,46 @@ async def diagnose_permissions(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(report[:1900], ephemeral=True)
 
 
+@bot.tree.command(name="testdelivery", description="Send clearly labeled test embeds to one WFO and one tsunami channel")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def test_delivery(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this command inside the alert Discord server.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    wfo_channel = next(
+        (channel for channel in guild.text_channels
+         if channel.name.startswith("wfo-") and channel.category is not None),
+        None,
+    )
+    tsunami_channel = discord.utils.get(guild.text_channels, name="ntwc-alerts")
+    results: list[str] = []
+
+    for label, channel in (("WFO", wfo_channel), ("Tsunami", tsunami_channel)):
+        if channel is None:
+            results.append(f"{label}: channel not found")
+            continue
+        embed = discord.Embed(
+            title=f"TEST MESSAGE — {label} delivery",
+            description="This is a controlled delivery test from Carolina Severe Weather Alerts HQ. No active warning is being issued.",
+            color=discord.Color.blue(),
+            timestamp=datetime.now(timezone.utc),
+        )
+        embed.add_field(name="Destination", value=f"#{channel.name}", inline=True)
+        embed.set_footer(text="TEST ONLY • Not an official NWS alert")
+        try:
+            await channel.send(embed=embed)
+            results.append(f"SUCCESS: test embed posted in #{channel.name}")
+        except discord.Forbidden:
+            results.append(f"FAILED: Discord denied sending in #{channel.name} (403 Forbidden)")
+        except discord.HTTPException as exc:
+            results.append(f"FAILED: #{channel.name} returned Discord HTTP error {exc.status}")
+
+    await interaction.followup.send("**Controlled delivery test**\n" + "\n".join(results), ephemeral=True)
+
+
 @bot.tree.command(name="directory", description="Show all NWS alert channels alphabetically by state")
 async def directory(interaction: discord.Interaction) -> None:
     pages = directory_pages()
