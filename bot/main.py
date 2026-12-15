@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any
 
@@ -55,6 +56,11 @@ STATE_NAMES = {
 intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 setup_lock = asyncio.Lock()
+TSUNAMI_FEEDS = {
+    "NTWC": {"name": "National Tsunami Warning Center", "url": "https://www.tsunami.gov/events/xml/PAAQAtom.xml", "channel": "ntwc-alerts"},
+    "PTWC": {"name": "Pacific Tsunami Warning Center", "url": "https://www.tsunami.gov/events/xml/PHEBAtom.xml", "channel": "ptwc-alerts"},
+}
+ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
 
 def init_db() -> None:
@@ -173,16 +179,115 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
                     # Reuse and rename the old ID-only channel once, then create state-specific copies.
                     legacy = discord.utils.get(guild.text_channels, name=office_id.lower())
                     if legacy:
-                        await legacy.edit(name=target, category=category,
-                            topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
-                            reason="Convert existing WFO channel into state-organized channel")
-                        channel = legacy
-                    else:
+                        try:
+                            await legacy.edit(name=target, category=category,
+                                topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
+                                reason="Convert existing WFO channel into state-organized channel")
+                            channel = legacy
+                        except discord.NotFound:
+                            legacy = None
+                    if not legacy:
                         channel = await guild.create_text_channel(
                             target, category=category,
                             topic=f"NWS alerts issued by {office_id} — {OFFICES[office_id]['name']}",
                             reason=f"WFO coverage channel for {STATE_NAMES[state]}")
                     log.info("Ensured #%s under %s", target, category_name)
+
+
+
+async def ensure_tsunami_channels(guild: discord.Guild) -> None:
+    category_name = "TSUNAMI WARNING CENTERS"
+    category = discord.utils.get(guild.categories, name=category_name)
+    if category is None:
+        category = await guild.create_category(category_name, reason="Official NOAA tsunami center alerts")
+        log.info("Created category %s", category_name)
+    for center_id, config in TSUNAMI_FEEDS.items():
+        channel_name = config["channel"]
+        channel = discord.utils.get(guild.text_channels, name=channel_name)
+        if channel is None:
+            await guild.create_text_channel(
+                channel_name, category=category,
+                topic=f"Official {config['name']} messages from Tsunami.gov. Follow local emergency instructions.",
+                reason=f"Official {config['name']} alert channel")
+            log.info("Created #%s for %s", channel_name, center_id)
+        elif channel.category_id != category.id:
+            await channel.edit(category=category, reason="Organize tsunami center alert channels")
+
+
+def atom_text(entry: ET.Element, tag: str) -> str:
+    node = entry.find(f"atom:{tag}", ATOM_NS)
+    return " ".join("".join(node.itertext()).split()) if node is not None else ""
+
+
+async def fetch_tsunami_feed(session: aiohttp.ClientSession, url: str) -> list[dict[str, str]]:
+    headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/atom+xml, application/xml"}
+    async with session.get(url, headers=headers) as response:
+        response.raise_for_status()
+        raw = await response.text()
+    root = ET.fromstring(raw)
+    entries = []
+    for entry in root.findall("atom:entry", ATOM_NS):
+        links = entry.findall("atom:link", ATOM_NS)
+        href = next((item.get("href", "") for item in links
+                     if item.get("rel", "alternate") == "alternate"), "")
+        entries.append({
+            "id": atom_text(entry, "id") or href,
+            "title": atom_text(entry, "title") or "Tsunami Center Message",
+            "summary": atom_text(entry, "summary") or atom_text(entry, "content"),
+            "updated": atom_text(entry, "updated") or atom_text(entry, "published"),
+            "url": href,
+        })
+    return entries
+
+
+async def deliver_tsunami_entry(center_id: str, entry: dict[str, str]) -> None:
+    alert_id = f"tsunami:{center_id}:{entry.get('id') or entry.get('url')}"
+    if alert_id.endswith(":") or was_posted(alert_id):
+        return
+    config = TSUNAMI_FEEDS[center_id]
+    channels = [c for guild in bot.guilds for c in guild.text_channels if c.name == config["channel"]]
+    if not channels:
+        log.warning("No Discord channel found for tsunami center %s", center_id)
+        return
+    description = entry.get("summary") or "Open the official bulletin for details."
+    if len(description) > 3900:
+        description = description[:3897] + "..."
+    title = entry.get("title") or f"{config['name']} Message"
+    color = discord.Color.red() if any(word in title.casefold() for word in ("warning", "watch", "advisory")) else discord.Color.blue()
+    embed = discord.Embed(title=title[:256], description=description, color=color, url=entry.get("url") or None)
+    embed.add_field(name="Issuing Center", value=config["name"], inline=False)
+    if entry.get("updated"):
+        embed.add_field(name="Message Updated", value=entry["updated"][:100], inline=True)
+    embed.set_footer(text="Official Tsunami.gov feed • Supplemental notification; follow official instructions")
+    delivered = 0
+    for channel in channels:
+        try:
+            await channel.send(embed=embed)
+            delivered += 1
+        except discord.Forbidden:
+            log.exception("Cannot post tsunami message in #%s", channel.name)
+    if delivered:
+        mark_posted(alert_id, center_id, "Tsunami Center Message")
+        log.info("Posted tsunami message from %s to %d channel(s): %s", center_id, delivered, title)
+
+
+@tasks.loop(seconds=POLL_SECONDS)
+async def poll_tsunami_centers() -> None:
+    timeout = aiohttp.ClientTimeout(total=60)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for center_id, config in TSUNAMI_FEEDS.items():
+            try:
+                entries = await fetch_tsunami_feed(session, config["url"])
+                log.info("%s tsunami feed returned %d messages", center_id, len(entries))
+                for entry in entries:
+                    await deliver_tsunami_entry(center_id, entry)
+            except Exception:
+                log.exception("Tsunami feed polling failed for %s", center_id)
+
+
+@poll_tsunami_centers.before_loop
+async def before_tsunami_poll() -> None:
+    await bot.wait_until_ready()
 
 
 async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
@@ -270,12 +375,21 @@ async def on_ready() -> None:
     for guild in bot.guilds:
         try:
             await ensure_server_layout(guild)
+            await ensure_tsunami_channels(guild)
         except discord.Forbidden:
             log.exception("Cannot create channels in %s. Grant Manage Channels permission.", guild.name)
         except Exception:
-            log.exception("Automatic state/WFO channel setup failed in %s", guild.name)
+            log.exception("Automatic alert-channel setup failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
+    if not poll_tsunami_centers.is_running():
+        poll_tsunami_centers.start()
+
+
+@bot.command(name="tsunami")
+async def tsunami(ctx: commands.Context) -> None:
+    lines = [f"{code} — {config['name']} -> #{config['channel']}" for code, config in TSUNAMI_FEEDS.items()]
+    await ctx.reply("Official NOAA Tsunami Warning Center feeds\n" + "\n".join(lines), mention_author=False)
 
 
 @bot.command(name="offices")
