@@ -1010,6 +1010,7 @@ async def poll_hazardous_weather_outlooks() -> None:
         offices = sorted(OFFICE_STATES)
         semaphore = asyncio.Semaphore(8)
 
+        hwo_failures: dict[int, int] = {}
         async def process_office(office_id: str) -> tuple[int, int]:
             async with semaphore:
                 try:
@@ -1018,15 +1019,18 @@ async def poll_hazardous_weather_outlooks() -> None:
                         return 0, 0
                     delivered = await deliver_hwo(product, office_id)
                     return (1 if delivered else 0), delivered
-                except Exception:
-                    log.exception("HWO polling failed for %s", office_id)
+                except aiohttp.ClientResponseError as exc:
+                    hwo_failures[exc.status] = hwo_failures.get(exc.status, 0) + 1
+                    return 0, 0
+                except Exception as exc:
+                    log.warning("HWO polling failed for %s: %s", office_id, exc)
                     return 0, 0
 
         results = await asyncio.gather(*(process_office(office) for office in offices))
         new_products = sum(item[0] for item in results)
         channel_copies = sum(item[1] for item in results)
-        log.info("HWO cycle checked %d WFOs; new products posted=%d; channel copies=%d",
-                 len(offices), new_products, channel_copies)
+        log.info("HWO cycle checked %d WFOs; new products posted=%d; channel copies=%d; HTTP failures=%s",
+                 len(offices), new_products, channel_copies, hwo_failures or "none")
 
 
 @poll_hazardous_weather_outlooks.before_loop
@@ -1348,18 +1352,20 @@ async def on_ready() -> None:
             log.exception("Could not load official NOAA WFO/state coverage; channel setup skipped")
             return
     for guild in bot.guilds:
-        try:
-            await ensure_server_layout(guild)
-        except discord.Forbidden:
-            log.exception("Cannot finish WFO channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
-        except Exception:
-            log.exception("WFO alert-channel setup failed in %s", guild.name)
+        # Provision the two high-priority tsunami destinations before the much
+        # larger WFO directory so WFO setup cannot delay their ACL configuration.
         try:
             await ensure_tsunami_channels(guild)
         except discord.Forbidden:
             log.exception("Cannot provision PTWC/NTWC channels in %s; bot needs Manage Channels and Manage Roles.", guild.name)
         except Exception:
             log.exception("PTWC/NTWC channel provisioning failed in %s", guild.name)
+        try:
+            await ensure_server_layout(guild)
+        except discord.Forbidden:
+            log.exception("Cannot finish WFO channel setup in %s. Grant Manage Channels and Manage Roles permissions.", guild.name)
+        except Exception:
+            log.exception("WFO alert-channel setup failed in %s", guild.name)
         try:
             await remove_optional_alert_channels(guild)
         except discord.Forbidden:
