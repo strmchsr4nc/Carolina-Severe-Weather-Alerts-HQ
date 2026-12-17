@@ -289,9 +289,9 @@ async def make_bot_can_post(channel: discord.TextChannel) -> None:
                  if role != channel.guild.default_role and role.managed]
     if not bot_roles and bot_member.top_role != channel.guild.default_role:
         bot_roles = [bot_member.top_role]
-    if not bot_roles:
-        raise RuntimeError("No dedicated bot role is available for channel posting")
-
+    # Some Discord applications have no separate managed bot role. A
+    # member-specific overwrite is still valid and is sufficient to grant
+    # this bot posting access without granting it to ordinary members.
     for role in bot_roles:
         overwrite = channel.overwrites_for(role)
         overwrite.view_channel = True
