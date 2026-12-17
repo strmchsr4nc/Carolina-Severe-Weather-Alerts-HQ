@@ -59,7 +59,16 @@ STATE_NAMES = {
     "GU":"Guam","AS":"American Samoa","MP":"Northern Mariana Islands","VI":"U.S. Virgin Islands"
 }
 intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
+
+class AlertBot(commands.Bot):
+    async def setup_hook(self) -> None:
+        # Register the command directly to the production server before the gateway READY event.
+        guild = discord.Object(id=1582053040788340788)
+        self.tree.copy_global_to(guild=guild)
+        synced = await self.tree.sync(guild=guild)
+        log.info("Registered %d application commands for guild %s during setup_hook", len(synced), guild.id)
+
+bot = AlertBot(command_prefix="!", intents=intents)
 setup_lock = asyncio.Lock()
 TSUNAMI_FEEDS = {
     "NTWC": {"name": "National Tsunami Warning Center", "url": "https://www.tsunami.gov/events/xml/PAAQAtom.xml", "channel": "ntwc-alerts"},
@@ -1053,15 +1062,7 @@ async def remove_optional_alert_channels(guild: discord.Guild) -> None:
 
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
-    try:
-        # Register commands directly to each connected server so they appear immediately,
-        # rather than waiting for Discord's global-command propagation.
-        for guild in bot.guilds:
-            bot.tree.copy_global_to(guild=guild)
-            synced = await bot.tree.sync(guild=guild)
-            log.info("Synchronized %d guild application commands in %s (%s)", len(synced), guild.name, guild.id)
-    except Exception:
-        log.exception("Could not synchronize Discord application commands")
+    log.info("Discord READY; connected guild IDs: %s", [guild.id for guild in bot.guilds])
     timeout = aiohttp.ClientTimeout(total=90)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
