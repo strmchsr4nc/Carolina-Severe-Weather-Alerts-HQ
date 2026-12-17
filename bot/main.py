@@ -18,6 +18,7 @@ log = logging.getLogger("cswa")
 
 DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
+HWO_POLL_SECONDS = max(300, int(os.getenv("HWO_POLL_SECONDS", "600")))
 HURRICANE_POLL_SECONDS = max(60, int(os.getenv("HURRICANE_POLL_SECONDS", "300")))
 NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
 FACEBOOK_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID", "").strip()
@@ -762,6 +763,115 @@ async def before_tsunami_poll() -> None:
     await bot.wait_until_ready()
 
 
+async def fetch_latest_hwo(session: aiohttp.ClientSession, office_id: str) -> dict[str, Any] | None:
+    """Fetch the latest Hazardous Weather Outlook text product for one NWS WFO."""
+    location_id = office_id[1:] if office_id.startswith("K") and len(office_id) == 4 else office_id
+    url = f"https://api.weather.gov/products/types/HWO/locations/{location_id}/latest"
+    headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json, application/ld+json"}
+    async with session.get(url, headers=headers) as response:
+        if response.status == 404:
+            return None
+        response.raise_for_status()
+        payload = await response.json()
+    if isinstance(payload, list):
+        return payload[0] if payload else None
+    graph = payload.get("@graph")
+    if isinstance(graph, list):
+        return graph[0] if graph else None
+    return payload if payload.get("productText") or payload.get("id") else None
+
+
+async def deliver_hwo(product: dict[str, Any], fallback_office: str) -> int:
+    """Publish a new full HWO product to every state copy of its issuing WFO."""
+    product_id = str(product.get("id") or product.get("@id") or "")
+    product_text = str(product.get("productText") or "").strip()
+    if not product_id or not product_text:
+        return 0
+    issuing = str(product.get("issuingOffice") or fallback_office).upper()
+    office_id = issuing if issuing in OFFICES else (f"K{issuing}" if f"K{issuing}" in OFFICES else fallback_office)
+    dedupe_id = f"hwo:{product_id}"
+    if was_posted(dedupe_id):
+        return 0
+    channels = await channels_for_office(office_id)
+    if not channels:
+        log.warning("No state-category channels found for HWO issuer %s", office_id)
+        return 0
+
+    issued = str(product.get("issuanceTime") or "Issuance time unavailable")
+    title = f"Hazardous Weather Outlook — {office_id}"
+    embed = discord.Embed(
+        title=title,
+        description=f"**Issued:** {issued}\\n**Forecast Office:** {OFFICES.get(office_id, {}).get('name', office_id)}",
+        color=discord.Color.orange(),
+        url=str(product.get("@id") or f"https://api.weather.gov/products/{product_id}"),
+    )
+    embed.add_field(name="Official NWS Text Product", value="The complete outlook follows in the message below.", inline=False)
+    embed.set_footer(text="National Weather Service • Hazardous Weather Outlook (HWO)")
+    prefix = "**FULL NATIONAL WEATHER SERVICE HAZARDOUS WEATHER OUTLOOK**\\n"
+    remaining = product_text
+    chunks: list[str] = []
+    limit = 1850 - len(prefix)
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        split_at = remaining.rfind("\\n", 0, limit)
+        if split_at < limit // 2:
+            split_at = remaining.rfind(" ", 0, limit)
+        if split_at < limit // 2:
+            split_at = limit
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:].lstrip()
+    total = len(chunks)
+    messages = [prefix + (f"Part {i}/{total}\\n" if total > 1 else "") + chunk
+                for i, chunk in enumerate(chunks, start=1)]
+    delivered = 0
+    for channel in channels:
+        try:
+            await channel.send(embed=embed)
+            for message in messages:
+                await channel.send(message)
+            delivered += 1
+        except discord.Forbidden:
+            log.exception("Cannot post HWO in #%s", channel.name)
+    if delivered:
+        mark_posted(dedupe_id, office_id, "Hazardous Weather Outlook")
+        log.info("Posted new HWO from %s to %d state channel copies: %s", office_id, delivered, product_id)
+    return delivered
+
+
+@tasks.loop(seconds=HWO_POLL_SECONDS)
+async def poll_hazardous_weather_outlooks() -> None:
+    timeout = aiohttp.ClientTimeout(total=90)
+    headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json, application/ld+json"}
+    async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+        offices = sorted(OFFICE_STATES)
+        semaphore = asyncio.Semaphore(8)
+
+        async def process_office(office_id: str) -> tuple[int, int]:
+            async with semaphore:
+                try:
+                    product = await fetch_latest_hwo(session, office_id)
+                    if not product:
+                        return 0, 0
+                    delivered = await deliver_hwo(product, office_id)
+                    return (1 if delivered else 0), delivered
+                except Exception:
+                    log.exception("HWO polling failed for %s", office_id)
+                    return 0, 0
+
+        results = await asyncio.gather(*(process_office(office) for office in offices))
+        new_products = sum(item[0] for item in results)
+        channel_copies = sum(item[1] for item in results)
+        log.info("HWO cycle checked %d WFOs; new products posted=%d; channel copies=%d",
+                 len(offices), new_products, channel_copies)
+
+
+@poll_hazardous_weather_outlooks.before_loop
+async def before_hwo_poll() -> None:
+    await bot.wait_until_ready()
+
+
 async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, Any]]:
     url = "https://api.weather.gov/alerts/active"
     async with session.get(url, headers={"User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json"}) as response:
@@ -1085,6 +1195,8 @@ async def on_ready() -> None:
             log.exception("Optional alert-channel removal failed in %s", guild.name)
     if not poll_nws.is_running():
         poll_nws.start()
+    if not poll_hazardous_weather_outlooks.is_running():
+        poll_hazardous_weather_outlooks.start()
 
 
 def directory_pages() -> list[str]:
