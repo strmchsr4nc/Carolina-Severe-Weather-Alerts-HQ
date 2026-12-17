@@ -1595,11 +1595,32 @@ async def test_delivery(interaction: discord.Interaction) -> None:
             await channel.send(embed=embed)
             results.append(f"SUCCESS: test embed posted in #{channel.name}")
         except discord.Forbidden:
-            results.append(f"FAILED: Discord denied sending in #{channel.name} (403 Forbidden)")
+            member = guild.me
+            perms = channel.permissions_for(member) if member else None
+            category_perms = channel.category.permissions_for(member) if member and channel.category else None
+            everyone = channel.overwrites_for(guild.default_role)
+            bot_member_overwrite = channel.overwrites_for(member) if member else None
+            role_lines = []
+            if member:
+                for role in member.roles:
+                    if role != guild.default_role:
+                        ow = channel.overwrites_for(role)
+                        if any(getattr(ow, key, None) is not None for key in ("view_channel", "send_messages", "embed_links")):
+                            role_lines.append(f"{role.name}:view={ow.view_channel},send={ow.send_messages},embed={ow.embed_links}")
+            results.append(
+                f"FAILED: #{channel.name} 403; effective view={getattr(perms,'view_channel',None)} "
+                f"send={getattr(perms,'send_messages',None)} embed={getattr(perms,'embed_links',None)}; "
+                f"category view={getattr(category_perms,'view_channel',None)} "
+                f"send={getattr(category_perms,'send_messages',None)}; "
+                f"@everyone send={everyone.send_messages}; "
+                f"bot-member send={getattr(bot_member_overwrite,'send_messages',None)} "
+                f"embed={getattr(bot_member_overwrite,'embed_links',None)}; "
+                f"bot-role overwrites={'; '.join(role_lines) or 'none'}"
+            )
         except discord.HTTPException as exc:
             results.append(f"FAILED: #{channel.name} returned Discord HTTP error {exc.status}")
 
-    await interaction.followup.send("**Controlled delivery test**\n" + "\n".join(results), ephemeral=True)
+    await interaction.followup.send("**Controlled delivery test**\\n" + "\\n".join(results), ephemeral=True)
 
 
 @bot.tree.command(name="testtsunami", description="Post a clearly labeled Pacific-wide tsunami simulation to the PTWC channel")
