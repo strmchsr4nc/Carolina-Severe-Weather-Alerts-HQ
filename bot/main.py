@@ -290,7 +290,17 @@ async def make_bot_can_post(channel: discord.TextChannel) -> None:
             reason="Dedicated role for the alert bot's channel posting access",
         )
 
-    # A newly created role is below the bot's top role and is manageable.
+    # The Discord-managed integration role may sit below a newly created role.
+    # Move the publisher role strictly beneath the bot's highest role so the bot
+    # is allowed to edit its channel overwrite.
+    target_position = max(1, bot_member.top_role.position - 1)
+    if publisher_role.position >= bot_member.top_role.position:
+        await guild.edit_role_positions(
+            positions={publisher_role: target_position},
+            reason="Place alert publisher role below the bot's highest role",
+        )
+        publisher_role = guild.get_role(publisher_role.id) or publisher_role
+
     if publisher_role not in bot_member.roles:
         await bot_member.add_roles(
             publisher_role,
