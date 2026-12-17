@@ -304,6 +304,19 @@ async def make_bot_can_post(channel: discord.TextChannel) -> None:
             reason="Allow the dedicated alert-bot role to publish official feed embeds; members remain read-only",
         )
 
+    # Discord applies a member-specific overwrite after role overwrites.
+    # Clear any stale member-level deny and explicitly allow the bot itself.
+    member_overwrite = channel.overwrites_for(bot_member)
+    member_overwrite.view_channel = True
+    member_overwrite.read_message_history = True
+    member_overwrite.send_messages = True
+    member_overwrite.embed_links = True
+    await channel.set_permissions(
+        bot_member,
+        overwrite=member_overwrite,
+        reason="Override stale bot-member channel denies while preserving @everyone read-only access",
+    )
+
     effective = channel.permissions_for(bot_member)
     if not (effective.view_channel and effective.read_message_history
             and effective.send_messages and effective.embed_links):
