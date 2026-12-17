@@ -273,31 +273,51 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
 
 
 async def make_bot_can_post(channel: discord.TextChannel) -> None:
-    """Grant posting access only to the bot member; everyone else stays read-only."""
-    bot_member = channel.guild.me
+    """Grant posting access through a dedicated, non-managed bot role."""
+    guild = channel.guild
+    bot_member = guild.me
     if bot_member is None:
         raise RuntimeError("Bot member is unavailable for this guild")
 
-    # Discord rejects edits to some integration-managed role overwrites.
-    # Use a member-specific overwrite directly instead of touching bot roles.
-    member_overwrite = channel.overwrites_for(bot_member)
-    member_overwrite.view_channel = True
-    member_overwrite.read_message_history = True
-    member_overwrite.send_messages = True
-    member_overwrite.embed_links = True
+    role_name = "CSWA Alert Publisher"
+    publisher_role = discord.utils.get(guild.roles, name=role_name)
+    if publisher_role is None:
+        publisher_role = await guild.create_role(
+            name=role_name,
+            permissions=discord.Permissions.none(),
+            mentionable=False,
+            hoist=False,
+            reason="Dedicated role for the alert bot's channel posting access",
+        )
+
+    # A newly created role is below the bot's top role and is manageable.
+    if publisher_role not in bot_member.roles:
+        await bot_member.add_roles(
+            publisher_role,
+            reason="Assign dedicated alert-publisher role to the bot",
+        )
+
+    overwrite = discord.PermissionOverwrite(
+        view_channel=True,
+        read_message_history=True,
+        send_messages=True,
+        embed_links=True,
+    )
     await channel.set_permissions(
-        bot_member,
-        overwrite=member_overwrite,
-        reason="Allow only the alert bot account to publish; ordinary members remain read-only",
+        publisher_role,
+        overwrite=overwrite,
+        reason="Allow the dedicated alert bot role to publish alerts",
     )
 
     effective = channel.permissions_for(bot_member)
     if not (effective.view_channel and effective.read_message_history
             and effective.send_messages and effective.embed_links):
         raise RuntimeError(
-            "Bot member overwrite did not produce required effective permissions: "
+            "Publisher role did not produce required effective permissions: "
             f"view={effective.view_channel}, history={effective.read_message_history}, "
-            f"send={effective.send_messages}, embeds={effective.embed_links}"
+            f"send={effective.send_messages}, embeds={effective.embed_links}, "
+            f"role_position={publisher_role.position}, "
+            f"bot_top_role_position={bot_member.top_role.position}"
         )
 
 
