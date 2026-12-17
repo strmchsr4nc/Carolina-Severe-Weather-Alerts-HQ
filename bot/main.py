@@ -801,13 +801,13 @@ async def deliver_hwo(product: dict[str, Any], fallback_office: str) -> int:
     title = f"Hazardous Weather Outlook — {office_id}"
     embed = discord.Embed(
         title=title,
-        description=f"**Issued:** {issued}\\n**Forecast Office:** {OFFICES.get(office_id, {}).get('name', office_id)}",
+        description=f"**Issued:** {issued}\n**Forecast Office:** {OFFICES.get(office_id, {}).get('name', office_id)}",
         color=discord.Color.orange(),
         url=str(product.get("@id") or f"https://api.weather.gov/products/{product_id}"),
     )
     embed.add_field(name="Official NWS Text Product", value="The complete outlook follows in the message below.", inline=False)
     embed.set_footer(text="National Weather Service • Hazardous Weather Outlook (HWO)")
-    prefix = "**FULL NATIONAL WEATHER SERVICE HAZARDOUS WEATHER OUTLOOK**\\n"
+    prefix = "**FULL NATIONAL WEATHER SERVICE HAZARDOUS WEATHER OUTLOOK**\n"
     remaining = product_text
     chunks: list[str] = []
     limit = 1850 - len(prefix)
@@ -815,7 +815,7 @@ async def deliver_hwo(product: dict[str, Any], fallback_office: str) -> int:
         if len(remaining) <= limit:
             chunks.append(remaining)
             break
-        split_at = remaining.rfind("\\n", 0, limit)
+        split_at = remaining.rfind("\n", 0, limit)
         if split_at < limit // 2:
             split_at = remaining.rfind(" ", 0, limit)
         if split_at < limit // 2:
@@ -823,7 +823,7 @@ async def deliver_hwo(product: dict[str, Any], fallback_office: str) -> int:
         chunks.append(remaining[:split_at])
         remaining = remaining[split_at:].lstrip()
     total = len(chunks)
-    messages = [prefix + (f"Part {i}/{total}\\n" if total > 1 else "") + chunk
+    messages = [prefix + (f"Part {i}/{total}\n" if total > 1 else "") + chunk
                 for i, chunk in enumerate(chunks, start=1)]
     delivered = 0
     for channel in channels:
@@ -1116,11 +1116,11 @@ async def push_active_alerts(interaction: discord.Interaction) -> None:
     log.info("Manual NWS active-alert replay completed: %d active feed records, %d alerts delivered, %d channel copies, %d unmapped",
              len(alerts), delivered_alerts, delivered_copies, unmapped)
     await interaction.followup.send(
-        "**NWS active-alert replay completed**\\n"
-        f"Active feed records: **{len(alerts)}**\\n"
-        f"Alerts reposted: **{delivered_alerts}**\\n"
-        f"Channel copies delivered: **{delivered_copies}**\\n"
-        f"Unmapped issuing offices: **{unmapped}**\\n"
+        "**NWS active-alert replay completed**\n"
+        f"Active feed records: **{len(alerts)}**\n"
+        f"Alerts reposted: **{delivered_alerts}**\n"
+        f"Channel copies delivered: **{delivered_copies}**\n"
+        f"Unmapped issuing offices: **{unmapped}**\n"
         "Only applicable WFO/state channels were targeted. Facebook and removed SPC/hurricane/tsunami channels were not touched.",
         ephemeral=True,
     )
@@ -1389,7 +1389,7 @@ async def diagnose_permissions(interaction: discord.Interaction) -> None:
         else:
             lines.append("No WFO text channel found under NORTH CAROLINA to inspect.")
 
-    report = "\\n".join(lines)
+    report = "\n".join(lines)
     await interaction.response.send_message(report[:1900], ephemeral=True)
 
 
@@ -1459,7 +1459,7 @@ async def test_tsunami(interaction: discord.Interaction) -> None:
     embed = discord.Embed(
         title="TEST ONLY — PACIFIC-WIDE TSUNAMI WARNING SIMULATION",
         description=(
-            "**THIS IS A DRILL MESSAGE — NOT AN OFFICIAL WARNING.**\\n\\n"
+            "**THIS IS A DRILL MESSAGE — NOT AN OFFICIAL WARNING.**\n\n"
             "Carolina Severe Weather Alerts HQ is testing Pacific-wide tsunami message delivery. "
             "This simulation does not represent an observed tsunami, an issued warning, or an "
             "instruction from the Pacific Tsunami Warning Center."
