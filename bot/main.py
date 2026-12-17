@@ -1576,138 +1576,76 @@ async def diagnose_permissions(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(report[:1900], ephemeral=True)
 
 
-@bot.tree.command(name="testdelivery", description="Send clearly labeled test embeds to a WFO, NTWC, and PTWC channel")
+@bot.tree.command(name="testdelivery", description="Send a clearly labeled test embed to a WFO alert channel")
 @discord.app_commands.default_permissions(manage_guild=True)
 async def test_delivery(interaction: discord.Interaction) -> None:
-    if interaction.guild is None:
-        await interaction.response.send_message("Run this command inside the alert Discord server.", ephemeral=True)
-        return
+    """Test the active WFO delivery path only; tsunami destinations were removed."""
+    try:
+        if interaction.guild is None:
+            await interaction.response.send_message(
+                "Run this command inside the alert Discord server.", ephemeral=True
+            )
+            return
 
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    guild = interaction.guild
-    wfo_channel = next(
-        (channel for channel in guild.text_channels
-         if channel.name.startswith("wfo-") and channel.category is not None),
-        None,
-    )
-    ntwc_channel = discord.utils.get(guild.text_channels, name="ntwc-alerts")
-    ptwc_channel = discord.utils.get(guild.text_channels, name="ptwc-alerts")
-    nhc_channel = discord.utils.get(guild.text_channels, name="nhc-bulletins")
-    cphc_channel = discord.utils.get(guild.text_channels, name="cphc-bulletins")
-    results: list[str] = []
+        # Acknowledge immediately so Discord does not expire the interaction.
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        guild = interaction.guild
+        log.info("testdelivery invoked by user_id=%s guild_id=%s", interaction.user.id, guild.id)
 
-    for label, channel in (("WFO", wfo_channel), ("NTWC", ntwc_channel), ("PTWC", ptwc_channel),
-                           ("NHC", nhc_channel), ("CPHC", cphc_channel)):
-        if channel is None:
-            results.append(f"{label}: channel not found")
-            continue
+        wfo_channel = next(
+            (channel for channel in guild.text_channels
+             if channel.name.startswith("wfo-") and channel.category is not None),
+            None,
+        )
+        if wfo_channel is None:
+            await interaction.followup.send(
+                "FAILED: no categorized WFO alert channel was found.", ephemeral=True
+            )
+            return
+
         embed = discord.Embed(
-            title=f"TEST MESSAGE — {label} delivery",
-            description="This is a controlled delivery test from Carolina Severe Weather Alerts HQ. No active warning is being issued.",
+            title="TEST MESSAGE — WFO delivery",
+            description=(
+                "This is a controlled delivery test from Carolina Severe Weather Alerts HQ. "
+                "No active warning is being issued."
+            ),
             color=discord.Color.blue(),
             timestamp=datetime.now(timezone.utc),
         )
-        embed.add_field(name="Destination", value=f"#{channel.name}", inline=True)
+        embed.add_field(name="Destination", value=f"#{wfo_channel.name}", inline=True)
         embed.set_footer(text="TEST ONLY • Not an official NWS alert")
+
         try:
-            await channel.send(embed=embed)
-            results.append(f"SUCCESS: test embed posted in #{channel.name}")
+            await wfo_channel.send(embed=embed)
+            result = f"SUCCESS: test embed posted in #{wfo_channel.name}"
+            log.info("testdelivery success channel=#%s user_id=%s", wfo_channel.name, interaction.user.id)
         except discord.Forbidden:
             member = guild.me
-            perms = channel.permissions_for(member) if member else None
-            category_perms = channel.category.permissions_for(member) if member and channel.category else None
-            everyone = channel.overwrites_for(guild.default_role)
-            bot_member_overwrite = channel.overwrites_for(member) if member else None
-            role_lines = []
-            if member:
-                for role in member.roles:
-                    if role != guild.default_role:
-                        ow = channel.overwrites_for(role)
-                        if any(getattr(ow, key, None) is not None for key in ("view_channel", "send_messages", "embed_links")):
-                            role_lines.append(f"{role.name}:view={ow.view_channel},send={ow.send_messages},embed={ow.embed_links}")
-            results.append(
-                f"FAILED: #{channel.name} 403; effective view={getattr(perms,'view_channel',None)} "
-                f"send={getattr(perms,'send_messages',None)} embed={getattr(perms,'embed_links',None)}; "
-                f"category view={getattr(category_perms,'view_channel',None)} "
-                f"send={getattr(category_perms,'send_messages',None)}; "
-                f"@everyone send={everyone.send_messages}; "
-                f"bot-member send={getattr(bot_member_overwrite,'send_messages',None)} "
-                f"embed={getattr(bot_member_overwrite,'embed_links',None)}; "
-                f"bot-role overwrites={'; '.join(role_lines) or 'none'}"
+            perms = wfo_channel.permissions_for(member) if member else None
+            result = (
+                f"FAILED: Discord denied posting in #{wfo_channel.name}; "
+                f"view={getattr(perms, 'view_channel', None)} "
+                f"send={getattr(perms, 'send_messages', None)} "
+                f"embed={getattr(perms, 'embed_links', None)}"
             )
+            log.exception("testdelivery Forbidden channel=#%s", wfo_channel.name)
         except discord.HTTPException as exc:
-            results.append(f"FAILED: #{channel.name} returned Discord HTTP error {exc.status}")
+            result = f"FAILED: Discord returned HTTP {exc.status} posting in #{wfo_channel.name}."
+            log.exception("testdelivery HTTPException channel=#%s", wfo_channel.name)
 
-    await interaction.followup.send("**Controlled delivery test**\\n" + "\\n".join(results), ephemeral=True)
+        await interaction.followup.send("**Controlled delivery test**\\n" + result, ephemeral=True)
+    except Exception:
+        log.exception("Unhandled /testdelivery interaction failure")
+        try:
+            message = "The delivery test encountered an internal error. The bot logged the exception for diagnosis."
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            log.exception("Could not send /testdelivery error response")
 
 
-@bot.tree.command(name="testtsunami", description="Post a clearly labeled Pacific-wide tsunami simulation to the PTWC channel")
-@discord.app_commands.default_permissions(manage_guild=True)
-async def test_tsunami(interaction: discord.Interaction) -> None:
-    """Send a simulation only; this is never an official tsunami warning."""
-    if interaction.guild is None:
-        await interaction.response.send_message(
-            "Run this command inside the alert Discord server.", ephemeral=True
-        )
-        return
-
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    channel = discord.utils.get(interaction.guild.text_channels, name="ptwc-alerts")
-    if channel is None:
-        await interaction.followup.send(
-            "PTWC test failed: #ptwc-alerts was not found. Create the channel or repair its setup, then retry.",
-            ephemeral=True,
-        )
-        return
-
-    embed = discord.Embed(
-        title="TEST ONLY — PACIFIC-WIDE TSUNAMI WARNING SIMULATION",
-        description=(
-            "**THIS IS A DRILL MESSAGE — NOT AN OFFICIAL WARNING.**\n\n"
-            "Carolina Severe Weather Alerts HQ is testing Pacific-wide tsunami message delivery. "
-            "This simulation does not represent an observed tsunami, an issued warning, or an "
-            "instruction from the Pacific Tsunami Warning Center."
-        ),
-        color=discord.Color.orange(),
-        timestamp=datetime.now(timezone.utc),
-    )
-    embed.add_field(
-        name="Simulated Coverage",
-        value="Pacific Ocean basin — Pacific-wide (simulation only)",
-        inline=False,
-    )
-    embed.add_field(
-        name="Required Action",
-        value="**No action is required.** Do not evacuate or change plans because of this test.",
-        inline=False,
-    )
-    embed.add_field(
-        name="Message Origin",
-        value="Carolina Severe Weather Alerts HQ — internal delivery test",
-        inline=False,
-    )
-    embed.set_footer(text="TEST / DRILL • NOT AN OFFICIAL NOAA / PTWC PRODUCT")
-    try:
-        await channel.send(embed=embed)
-    except discord.Forbidden:
-        await interaction.followup.send(
-            "PTWC test failed: Discord denied permission to send in #ptwc-alerts. "
-            "Grant the bot View Channel, Send Messages, and Embed Links.",
-            ephemeral=True,
-        )
-        return
-    except discord.HTTPException as exc:
-        await interaction.followup.send(
-            f"PTWC test failed: Discord returned HTTP error {exc.status}.",
-            ephemeral=True,
-        )
-        return
-
-    await interaction.followup.send(
-        "SUCCESS: the clearly labeled Pacific-wide tsunami simulation was posted in #ptwc-alerts. "
-        "It is marked TEST ONLY and explicitly says no action is required.",
-        ephemeral=True,
-    )
 
 
 @bot.tree.command(name="directory", description="Show all NWS alert channels alphabetically by state")
@@ -1729,12 +1667,6 @@ async def directory_prefix(ctx: commands.Context) -> None:
     pages = directory_pages()
     for index, page in enumerate(pages, start=1):
         await ctx.send(f"**NWS Alert Channel Directory — Page {index}/{len(pages)}**\n{page}")
-
-
-@bot.command(name="tsunami")
-async def tsunami(ctx: commands.Context) -> None:
-    lines = [f"{code} — {config['name']} -> #{config['channel']}" for code, config in TSUNAMI_FEEDS.items()]
-    await ctx.reply("Official NOAA Tsunami Warning Center feeds\n" + "\n".join(lines), mention_author=False)
 
 
 @bot.command(name="offices")
