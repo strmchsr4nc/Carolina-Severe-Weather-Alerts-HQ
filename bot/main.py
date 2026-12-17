@@ -1204,12 +1204,10 @@ async def remove_optional_alert_channels(guild: discord.Guild) -> None:
     channel_names = {
         "spc-outlooks", "spc-mesoscale-discussions",
         "nhc-bulletins", "cphc-bulletins",
-        "ntwc-alerts", "ptwc-alerts",
     }
     category_names = {
         "STORM PREDICTION CENTER",
         "HURRICANE CENTERS",
-        "TSUNAMI WARNING CENTERS",
     }
     for channel in list(guild.text_channels):
         if channel.name in channel_names:
@@ -1243,6 +1241,12 @@ async def on_ready() -> None:
         except Exception:
             log.exception("WFO alert-channel setup failed in %s", guild.name)
         try:
+            await ensure_tsunami_channels(guild)
+        except discord.Forbidden:
+            log.exception("Cannot provision PTWC/NTWC channels in %s; bot needs Manage Channels and Manage Roles.", guild.name)
+        except Exception:
+            log.exception("PTWC/NTWC channel provisioning failed in %s", guild.name)
+        try:
             await remove_optional_alert_channels(guild)
         except discord.Forbidden:
             log.exception("Cannot remove optional alert channels in %s; bot needs Manage Channels.", guild.name)
@@ -1252,6 +1256,8 @@ async def on_ready() -> None:
         poll_nws.start()
     if not poll_hazardous_weather_outlooks.is_running():
         poll_hazardous_weather_outlooks.start()
+    if not poll_tsunami_centers.is_running():
+        poll_tsunami_centers.start()
 
 
 def directory_pages() -> list[str]:
