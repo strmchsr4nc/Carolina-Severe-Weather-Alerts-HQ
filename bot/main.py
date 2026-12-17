@@ -352,38 +352,71 @@ async def ensure_server_layout(guild: discord.Guild) -> None:
 
 
 async def ensure_tsunami_channels(guild: discord.Guild) -> None:
+    """Provision NTWC and PTWC independently so one channel's ACL failure cannot block the other."""
     category_name = "TSUNAMI WARNING CENTERS"
     category = discord.utils.get(guild.categories, name=category_name)
     if category is None:
         category = await guild.create_category(category_name, reason="Official NOAA tsunami center alerts")
         log.info("Created category %s", category_name)
-    category_overwrite = category.overwrites_for(guild.default_role)
-    category_overwrite.view_channel = True
-    category_overwrite.read_message_history = True
-    category_overwrite.send_messages = False
-    category_overwrite.send_messages_in_threads = False
-    category_overwrite.create_public_threads = False
-    category_overwrite.create_private_threads = False
-    category_overwrite.add_reactions = False
-    await category.set_permissions(
-        guild.default_role,
-        overwrite=category_overwrite,
-        reason="Keep tsunami alert category read-only for members",
-    )
+
+    # Configure category visibility separately. Channel creation must still proceed
+    # if an existing category overwrite cannot be edited.
+    try:
+        category_overwrite = category.overwrites_for(guild.default_role)
+        category_overwrite.view_channel = True
+        category_overwrite.read_message_history = True
+        category_overwrite.send_messages = False
+        category_overwrite.send_messages_in_threads = False
+        category_overwrite.create_public_threads = False
+        category_overwrite.create_private_threads = False
+        category_overwrite.add_reactions = False
+        await category.set_permissions(
+            guild.default_role,
+            overwrite=category_overwrite,
+            reason="Keep tsunami alert category read-only for members",
+        )
+    except discord.Forbidden:
+        log.exception("Cannot update @everyone permissions on %s; continuing with channel provisioning", category_name)
+
     for center_id, config in TSUNAMI_FEEDS.items():
         channel_name = config["channel"]
-        channel = discord.utils.get(guild.text_channels, name=channel_name)
-        if channel is None:
-            channel = await guild.create_text_channel(
-                channel_name, category=category,
-                topic=f"Official {config['name']} messages from Tsunami.gov. Follow local emergency instructions.",
-                reason=f"Official {config['name']} alert channel")
-            log.info("Created #%s for %s", channel_name, center_id)
-        elif channel.category_id != category.id:
-            await channel.edit(category=category, reason="Organize tsunami center alert channels")
-        await make_alert_channel_read_only(channel)
-        await make_bot_can_post(channel)
-        log.info("Configured read-only member access and bot posting access for #%s", channel_name)
+        try:
+            channel = discord.utils.get(guild.text_channels, name=channel_name)
+            if channel is None:
+                channel = await guild.create_text_channel(
+                    channel_name, category=category,
+                    topic=f"Official {config['name']} messages from Tsunami.gov. Follow local emergency instructions.",
+                    reason=f"Official {config['name']} alert channel")
+                log.info("Created #%s for %s", channel_name, center_id)
+            elif channel.category_id != category.id:
+                await channel.edit(category=category, reason="Organize tsunami center alert channels")
+
+            try:
+                await make_alert_channel_read_only(channel)
+                log.info("Configured member read-only permissions for #%s", channel_name)
+            except discord.Forbidden:
+                log.exception("Cannot apply read-only @everyone overwrite to #%s", channel_name)
+
+            # This member-specific overwrite is optional. A denied overwrite must
+            # not prevent creation/configuration of the other center's channel.
+            try:
+                await make_bot_can_post(channel)
+                log.info("Configured bot-specific posting access for #%s", channel_name)
+            except discord.Forbidden:
+                member = guild.me
+                effective = channel.permissions_for(member) if member else None
+                log.error(
+                    "Cannot apply bot member overwrite for #%s; effective view=%s send=%s embed=%s. "
+                    "Check the bot role's channel-level Send Messages and Embed Links allows.",
+                    channel_name,
+                    getattr(effective, "view_channel", None),
+                    getattr(effective, "send_messages", None),
+                    getattr(effective, "embed_links", None),
+                )
+        except discord.Forbidden:
+            log.exception("Discord denied creation or organization of #%s; continuing to the next tsunami center", channel_name)
+        except discord.HTTPException:
+            log.exception("Discord HTTP error while provisioning #%s; continuing to the next tsunami center", channel_name)
 
 
 
