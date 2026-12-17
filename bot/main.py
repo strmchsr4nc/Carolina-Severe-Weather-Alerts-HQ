@@ -760,10 +760,11 @@ async def fetch_active_alerts(session: aiohttp.ClientSession) -> list[dict[str, 
         return (await response.json()).get("features", [])
 
 
-async def channels_for_office(office_id: str) -> list[discord.TextChannel]:
+async def channels_for_office(office_id: str, guild: discord.Guild | None = None) -> list[discord.TextChannel]:
     target = channel_slug(office_id)
     state_categories = {STATE_NAMES[s].upper() for s in OFFICE_STATES.get(office_id, set())}
-    return [c for c in bot.get_all_channels()
+    source = guild.text_channels if guild is not None else bot.get_all_channels()
+    return [c for c in source
             if isinstance(c, discord.TextChannel) and c.name == target
             and c.category and c.category.name in state_categories]
 
@@ -873,7 +874,7 @@ async def post_facebook_alert(session: aiohttp.ClientSession, alert_id: str,
         return False
 
 
-async def deliver_alert(feature: dict[str, Any]) -> None:
+async def deliver_alert(feature: dict[str, Any], *, force: bool = False, target_guild: discord.Guild | None = None) -> int:
     props = feature.get("properties") or {}
     alert_id = str(feature.get("id") or props.get("id") or "")
     if not alert_id:
@@ -881,20 +882,20 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
     event = str(props.get("event") or "NWS Alert")
     event_folded = event.casefold()
     is_warning_or_watch = "warning" in event_folded or "watch" in event_folded
-    if is_warning_or_watch and alert_affects_facebook_states(props):
+    if not force and is_warning_or_watch and alert_affects_facebook_states(props):
         timeout = aiohttp.ClientTimeout(total=30)
         async with aiohttp.ClientSession(timeout=timeout) as facebook_session:
             await post_facebook_alert(facebook_session, alert_id, props, event)
 
-    if was_posted(alert_id):
-        return
+    if was_posted(alert_id) and not force:
+        return 0
     office_id = office_from_alert(props)
     if not office_id:
-        return
-    channels = await channels_for_office(office_id)
+        return 0
+    channels = await channels_for_office(office_id, target_guild)
     if not channels:
         log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
-        return
+        return 0
     headline = props.get("headline") or event
     if len(headline) > 3900:
         headline = headline[:3897] + "..."
@@ -951,12 +952,59 @@ async def deliver_alert(feature: dict[str, Any]) -> None:
     for channel in channels:
         try:
             await channel.send(embed=embed)
+            for product_message in product_messages:
+                await channel.send(product_message)
             delivered += 1
         except discord.Forbidden:
             log.exception("Cannot post alert in #%s", channel.name)
     if delivered:
         mark_posted(alert_id, office_id, props.get("messageType") or "Alert")
-        log.info("Posted %s from %s to %d state channel copies", event, office_id, delivered)
+        log.info("Posted %s from %s to %d state channel copies%s", event, office_id, delivered,
+                 " (manual replay)" if force else "")
+    return delivered
+
+
+@bot.tree.command(name="pushactive", description="Repost all currently active NWS alerts to their applicable WFO/state channels")
+@discord.app_commands.default_permissions(manage_guild=True)
+async def push_active_alerts(interaction: discord.Interaction) -> None:
+    if interaction.guild is None:
+        await interaction.response.send_message("Run this command inside the alert Discord server.", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    timeout = aiohttp.ClientTimeout(total=90)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            alerts = await fetch_active_alerts(session)
+    except Exception:
+        log.exception("Manual active-alert replay could not retrieve the NWS feed")
+        await interaction.followup.send("Could not retrieve the live NWS active-alert feed. No messages were reposted.", ephemeral=True)
+        return
+
+    delivered_alerts = 0
+    delivered_copies = 0
+    unmapped = 0
+    for feature in alerts:
+        props = feature.get("properties") or {}
+        if not office_from_alert(props):
+            unmapped += 1
+            continue
+        copies = await deliver_alert(feature, force=True, target_guild=interaction.guild)
+        if copies:
+            delivered_alerts += 1
+            delivered_copies += copies
+
+    log.info("Manual NWS active-alert replay completed: %d active feed records, %d alerts delivered, %d channel copies, %d unmapped",
+             len(alerts), delivered_alerts, delivered_copies, unmapped)
+    await interaction.followup.send(
+        "**NWS active-alert replay completed**\\n"
+        f"Active feed records: **{len(alerts)}**\\n"
+        f"Alerts reposted: **{delivered_alerts}**\\n"
+        f"Channel copies delivered: **{delivered_copies}**\\n"
+        f"Unmapped issuing offices: **{unmapped}**\\n"
+        "Only applicable WFO/state channels were targeted. Facebook and removed SPC/hurricane/tsunami channels were not touched.",
+        ephemeral=True,
+    )
 
 
 @tasks.loop(seconds=POLL_SECONDS)
