@@ -208,8 +208,11 @@ def office_from_alert(props: dict[str, Any]) -> str | None:
             # Normalize those to the K-prefixed three-letter CWA key used by
             # the bot's NOAA coverage map, while preserving exact matches.
             normalized_candidates = [candidate]
-            if len(candidate) == 4 and candidate[0] in {"P", "A"}:
-                normalized_candidates.append("K" + candidate[-3:])
+            if len(candidate) == 4:
+                # GIS fullstaid values may be either the bare three-letter CWA
+                # or a prefixed identifier; normalize all VTEC office tokens
+                # to the bot's canonical K+CWA key as a fallback.
+                normalized_candidates.extend([candidate[-3:], "K" + candidate[-3:]])
             for normalized in normalized_candidates:
                 if normalized in OFFICES:
                     return normalized
