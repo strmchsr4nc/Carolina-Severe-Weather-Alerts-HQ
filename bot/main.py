@@ -155,34 +155,51 @@ async def gis_features(session: aiohttp.ClientSession, layer: int, fields: str) 
 
 
 async def load_nws_coverage(session: aiohttp.ClientSession) -> None:
-    """Build WFO-to-state coverage from NOAA CWA and public forecast-zone GIS layers."""
-    office_rows = await gis_features(session, 1, "cwa,fullstaid,citystate,city,state,st")
+    """Build WFO-to-state coverage using NOAA three-letter WFO/CWA fields."""
+    # Layer 1 exposes wfo as the three-letter office code (e.g. RAH).
+    # fullstaid is a separate GIS identifier, not a safe VTEC routing key.
+    office_rows = await gis_features(session, 1, "cwa,wfo,fullstaid,citystate,city,state,st")
     zone_rows = await gis_features(session, 8, "state,cwa")
     cwa_to_office: dict[str, str] = {}
     OFFICE_STATES.clear()
+    loaded = 0
     for row in office_rows:
         cwa = str(row.get("cwa") or "").strip().upper()
-        office_id = str(row.get("fullstaid") or "").strip().upper()
-        if cwa and office_id:
+        wfo = str(row.get("wfo") or "").strip().upper()
+        fullstaid = str(row.get("fullstaid") or "").strip().upper()
+        # Prefer the authoritative three-letter WFO field; normalize fallback.
+        office_id = ("K" + wfo) if re.fullmatch(r"[A-Z]{3}", wfo) else (
+            fullstaid if re.fullmatch(r"K[A-Z]{3}", fullstaid) else
+            ("K" + fullstaid if re.fullmatch(r"[A-Z]{3}", fullstaid) else "")
+        )
+        if not office_id:
+            continue
+        name = str(row.get("citystate") or row.get("city") or office_id).strip()
+        city_alias = str(row.get("city") or "").strip().casefold()
+        OFFICES[office_id] = {"name": name, "aliases": [city_alias] if city_alias else []}
+        if cwa:
             cwa_to_office[cwa[:3]] = office_id
-            OFFICES[office_id] = {
-                "name": str(row.get("citystate") or row.get("city") or cwa).strip(),
-                "aliases": [str(row.get("city") or "").strip().casefold()]
-            }
-            # Every WFO must have at least its office-location state. Zone coverage
-            # below adds every additional state served by that office.
-            home_state = str(row.get("st") or "").strip().upper()
-            if home_state in STATE_NAMES:
-                OFFICE_STATES.setdefault(office_id, set()).add(home_state)
+        if wfo:
+            cwa_to_office[wfo] = office_id
+        home_state = str(row.get("st") or "").strip().upper()
+        if home_state not in STATE_NAMES:
+            state_name = str(row.get("state") or "").strip().casefold()
+            home_state = next((code for code, label in STATE_NAMES.items()
+                               if label.casefold() == state_name), "")
+        if home_state in STATE_NAMES:
+            OFFICE_STATES.setdefault(office_id, set()).add(home_state)
+        loaded += 1
     for row in zone_rows:
         cwa = str(row.get("cwa") or "").strip().upper()[:3]
         state = str(row.get("state") or "").strip().upper()
         office_id = cwa_to_office.get(cwa)
         if office_id and state in STATE_NAMES:
             OFFICE_STATES.setdefault(office_id, set()).add(state)
-    log.info("Loaded NOAA coverage for %d WFOs across %d state/territory categories",
-             len(OFFICE_STATES), len({s for states in OFFICE_STATES.values() for s in states}))
-
+    category_count = len({state for states in OFFICE_STATES.values() for state in states})
+    log.info("Loaded NOAA coverage: office rows=%d; WFOs=%d; state/territory categories=%d; sample keys=%r",
+             loaded, len(OFFICE_STATES), category_count, sorted(OFFICE_STATES)[:12])
+    if not OFFICE_STATES:
+        raise RuntimeError("NOAA GIS coverage returned no usable WFO-to-state mappings")
 
 def office_from_alert(props: dict[str, Any]) -> str | None:
     """Resolve the issuing WFO from NWS sender metadata, VTEC, or UGC zone IDs."""
