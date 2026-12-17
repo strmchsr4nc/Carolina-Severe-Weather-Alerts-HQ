@@ -20,7 +20,7 @@ DISCORD_TOKEN = os.environ["DISCORD_TOKEN"]
 POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "45")))
 HWO_POLL_SECONDS = max(300, int(os.getenv("HWO_POLL_SECONDS", "600")))
 HURRICANE_POLL_SECONDS = max(60, int(os.getenv("HURRICANE_POLL_SECONDS", "300")))
-NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (contact: configure-me)")
+NWS_USER_AGENT = os.getenv("NWS_USER_AGENT", "CarolinaSevereWeatherAlertsHQ/0.1 (https://carolinasvrwxresearch.com)")
 FACEBOOK_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID", "").strip()
 FACEBOOK_PAGE_ACCESS_TOKEN = os.getenv("FACEBOOK_PAGE_ACCESS_TOKEN", "").strip()
 FACEBOOK_GRAPH_API_VERSION = os.getenv("FACEBOOK_GRAPH_API_VERSION", "v23.0").strip()
@@ -774,24 +774,62 @@ def atom_text(entry: ET.Element, tag: str) -> str:
 
 
 async def fetch_tsunami_feed(session: aiohttp.ClientSession, url: str) -> list[dict[str, str]]:
-    headers = {"User-Agent": NWS_USER_AGENT, "Accept": "application/atom+xml, application/xml"}
+    """Fetch the official Atom feed, falling back to the center's official CAP-TSU document."""
+    headers = {
+        "User-Agent": NWS_USER_AGENT,
+        "Accept": "application/atom+xml, application/cap+xml, application/xml, text/xml",
+    }
     async with session.get(url, headers=headers) as response:
         response.raise_for_status()
         raw = await response.text()
     root = ET.fromstring(raw)
-    entries = []
-    for entry in root.findall("atom:entry", ATOM_NS):
-        links = entry.findall("atom:link", ATOM_NS)
-        href = next((item.get("href", "") for item in links
-                     if item.get("rel", "alternate") == "alternate"), "")
-        entries.append({
-            "id": atom_text(entry, "id") or href,
-            "title": atom_text(entry, "title") or "Tsunami Center Message",
-            "summary": atom_text(entry, "summary") or atom_text(entry, "content"),
-            "updated": atom_text(entry, "updated") or atom_text(entry, "published"),
-            "url": href,
-        })
-    return entries
+
+    # Normal Atom syndication feed.
+    atom_entries = root.findall("atom:entry", ATOM_NS)
+    if atom_entries:
+        entries: list[dict[str, str]] = []
+        for entry in atom_entries:
+            links = entry.findall("atom:link", ATOM_NS)
+            href = next((item.get("href", "") for item in links
+                         if item.get("rel", "alternate") == "alternate"), "")
+            entries.append({
+                "id": atom_text(entry, "id") or href,
+                "title": atom_text(entry, "title") or "Tsunami Center Message",
+                "summary": atom_text(entry, "summary") or atom_text(entry, "content"),
+                "updated": atom_text(entry, "updated") or atom_text(entry, "published"),
+                "url": href,
+            })
+        return entries
+
+    # tsunami.gov also publishes one current CAP-TSU XML document per center.
+    def cap_text(parent: ET.Element, name: str) -> str:
+        node = next((child for child in list(parent) if child.tag.rsplit("}", 1)[-1] == name), None)
+        return "".join(node.itertext()).strip() if node is not None else ""
+
+    if root.tag.rsplit("}", 1)[-1] != "alert":
+        raise ValueError(f"Unsupported tsunami feed XML root: {root.tag}")
+    info = next((child for child in list(root) if child.tag.rsplit("}", 1)[-1] == "info"), None)
+    if info is None:
+        return []
+    event = cap_text(info, "event") or "Tsunami Center Message"
+    headline = cap_text(info, "headline") or event
+    description = cap_text(info, "description")
+    instruction = cap_text(info, "instruction")
+    area = next((child for child in list(info) if child.tag.rsplit("}", 1)[-1] == "area"), None)
+    area_desc = cap_text(area, "areaDesc") if area is not None else ""
+    summary = "\\n\\n".join(part for part in (description, instruction,
+        f"Affected area: {area_desc}" if area_desc else "") if part)
+    identifier = cap_text(root, "identifier") or cap_text(root, "sent")
+    sent = cap_text(root, "sent")
+    resources = [child for child in list(info) if child.tag.rsplit("}", 1)[-1] == "resource"]
+    resource_uri = cap_text(resources[0], "uri") if resources else ""
+    return [{
+        "id": identifier,
+        "title": headline,
+        "summary": summary or "Open the official tsunami bulletin for details.",
+        "updated": sent,
+        "url": resource_uri or "https://www.tsunami.gov/",
+    }]
 
 
 async def deliver_tsunami_entry(center_id: str, entry: dict[str, str]) -> None:
