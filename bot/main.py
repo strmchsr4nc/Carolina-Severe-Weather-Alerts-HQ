@@ -435,16 +435,26 @@ async def ensure_tsunami_channels(guild: discord.Guild) -> None:
             try:
                 await make_bot_can_post(channel)
                 log.info("Configured bot-specific posting access for #%s", channel_name)
-            except discord.Forbidden:
+            except discord.Forbidden as exc:
                 member = guild.me
                 effective = channel.permissions_for(member) if member else None
-                log.error(
-                    "Cannot apply bot member overwrite for #%s; effective view=%s send=%s embed=%s. "
-                    "Check the bot role's channel-level Send Messages and Embed Links allows.",
-                    channel_name,
+                guild_perms = member.guild_permissions if member else None
+                log.exception(
+                    "BOT_OVERWRITE_FORBIDDEN channel=#%s center=%s error=%r "
+                    "guild_manage_channels=%s guild_manage_roles=%s guild_administrator=%s "
+                    "bot_roles=%s effective_view=%s effective_send=%s effective_embed=%s "
+                    "category_id=%s channel_overwrites=%s category_overwrites=%s",
+                    channel_name, center_id, exc,
+                    getattr(guild_perms, "manage_channels", None),
+                    getattr(guild_perms, "manage_roles", None),
+                    getattr(guild_perms, "administrator", None),
+                    [f"{r.name}:{r.id}:managed={r.managed}" for r in (member.roles if member else [])],
                     getattr(effective, "view_channel", None),
                     getattr(effective, "send_messages", None),
                     getattr(effective, "embed_links", None),
+                    channel.category_id,
+                    [(target.name, str(overwrite)) for target, overwrite in channel.overwrites.items()],
+                    [(target.name, str(overwrite)) for target, overwrite in channel.category.overwrites.items()] if channel.category else [],
                 )
         except discord.Forbidden:
             log.exception("Discord denied creation or organization of #%s; continuing to the next tsunami center", channel_name)
