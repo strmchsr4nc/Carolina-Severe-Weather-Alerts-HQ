@@ -185,15 +185,36 @@ async def load_nws_coverage(session: aiohttp.ClientSession) -> None:
 
 
 def office_from_alert(props: dict[str, Any]) -> str | None:
-    sender = " ".join(str(v) for v in (props.get("senderName"), props.get("sender"), props.get("issuingOffice")) if v)
+    """Resolve the issuing WFO from NWS sender metadata, VTEC, or UGC zone IDs."""
+    sender = " ".join(str(v) for v in (
+        props.get("senderName"), props.get("sender"), props.get("issuingOffice"),
+        props.get("office"), props.get("source")
+    ) if v)
     folded = sender.casefold()
+
+    # Prefer explicit four-character WFO IDs in sender metadata.
     for office_id in OFFICES:
-        if office_id.casefold() in folded:
+        if re.search(rf"(?<![A-Z0-9]){re.escape(office_id)}(?![A-Z0-9])", sender.upper()):
             return office_id
+
+    # VTEC strings identify the issuing office (e.g. /O.NEW.KRAH.TO.W.0001...).
+    parameters = props.get("parameters") or {}
+    vtec_values = parameters.get("VTEC") or parameters.get("vtec") or []
+    if isinstance(vtec_values, str):
+        vtec_values = [vtec_values]
+    for value in vtec_values:
+        for candidate in re.findall(r"(?<![A-Z0-9])([A-Z][A-Z0-9]{3})(?=\.)", str(value).upper()):
+            if candidate in OFFICES:
+                return candidate
+
+    # UGC zone/county identifiers begin with the two-character state FIPS,
+    # not a WFO. Do not guess an office from state alone.
+
     for office_id, info in OFFICES.items():
         if any(alias and alias in folded for alias in info.get("aliases", [])):
             return office_id
-    log.warning("Unmapped NWS sender metadata=%r event=%r", sender, props.get("event"))
+    log.warning("Unmapped NWS alert event=%r sender=%r VTEC=%r parameters_keys=%r",
+                props.get("event"), sender, vtec_values, sorted(parameters.keys()) if isinstance(parameters, dict) else [])
     return None
 
 
@@ -1013,7 +1034,12 @@ async def deliver_alert(feature: dict[str, Any], *, force: bool = False, target_
         return 0
     channels = await channels_for_office(office_id, target_guild)
     if not channels:
-        log.warning("No state-category channels found for %s (%s)", office_id, channel_slug(office_id))
+        expected_categories = sorted(STATE_NAMES[s].upper() for s in OFFICE_STATES.get(office_id, set()))
+        log.warning("No state-category channels found for %s (%s); expected_categories=%r; guild=%s; available_matching_channels=%r",
+                    office_id, channel_slug(office_id), expected_categories,
+                    getattr(target_guild, "id", "all"),
+                    [c.name for c in (target_guild.text_channels if target_guild else bot.get_all_channels())
+                     if isinstance(c, discord.TextChannel) and c.name == channel_slug(office_id)])
         return 0
     headline = props.get("headline") or event
     if len(headline) > 3900:
@@ -1075,7 +1101,9 @@ async def deliver_alert(feature: dict[str, Any], *, force: bool = False, target_
                 await channel.send(product_message)
             delivered += 1
         except discord.Forbidden:
-            log.exception("Cannot post alert in #%s", channel.name)
+            log.exception("Discord permission denied posting alert %s in #%s (%s)", alert_id, channel.name, channel.id)
+        except discord.HTTPException:
+            log.exception("Discord HTTP failure posting alert %s in #%s (%s)", alert_id, channel.name, channel.id)
     if delivered:
         mark_posted(alert_id, office_id, props.get("messageType") or "Alert")
         log.info("Posted %s from %s to %d state channel copies%s", event, office_id, delivered,
