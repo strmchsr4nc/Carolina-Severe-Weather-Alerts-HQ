@@ -1199,7 +1199,6 @@ async def before_poll() -> None:
     await bot.wait_until_ready()
 
 
-@bot.event
 async def remove_optional_alert_channels(guild: discord.Guild) -> None:
     """Remove SPC, hurricane-center, and tsunami-center channels/categories."""
     channel_names = {
@@ -1225,6 +1224,7 @@ async def remove_optional_alert_channels(guild: discord.Guild) -> None:
             log.info("Removed optional alert category %s", category.name)
 
 
+@bot.event
 async def on_ready() -> None:
     log.info("Logged in as %s (%s)", bot.user, bot.user.id if bot.user else "?")
     log.info("Discord READY; connected guild IDs: %s", [guild.id for guild in bot.guilds])
