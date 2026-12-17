@@ -1325,11 +1325,11 @@ async def remove_optional_alert_channels(guild: discord.Guild) -> None:
     """Remove SPC, hurricane-center, and tsunami-center channels/categories."""
     channel_names = {
         "spc-outlooks", "spc-mesoscale-discussions",
-        "nhc-bulletins", "cphc-bulletins",
+        "nhc-bulletins", "cphc-bulletins", "ntwc-alerts", "ptwc-alerts",
     }
     category_names = {
         "STORM PREDICTION CENTER",
-        "HURRICANE CENTERS",
+        "HURRICANE CENTERS", "TSUNAMI WARNING CENTERS",
     }
     for channel in list(guild.text_channels):
         if channel.name in channel_names:
@@ -1339,9 +1339,17 @@ async def remove_optional_alert_channels(guild: discord.Guild) -> None:
         if category.name in category_names:
             # Delete any remaining children in these dedicated categories.
             for child in list(category.channels):
-                await child.delete(reason="User requested removal of SPC, hurricane, and tsunami channels")
-            await category.delete(reason="User requested removal of SPC, hurricane, and tsunami categories")
+                await child.delete(reason="User requested removal of optional alert channels")
+            await category.delete(reason="User requested removal of optional alert categories")
             log.info("Removed optional alert category %s", category.name)
+
+    publisher_role = discord.utils.get(guild.roles, name="CSWA Alert Publisher")
+    if publisher_role is not None:
+        try:
+            await publisher_role.delete(reason="Tsunami alert destinations removed")
+            log.info("Removed unused CSWA Alert Publisher role")
+        except discord.Forbidden:
+            log.warning("Could not remove unused CSWA Alert Publisher role; leaving it in place")
 
 
 @bot.event
@@ -1356,14 +1364,6 @@ async def on_ready() -> None:
             log.exception("Could not load official NOAA WFO/state coverage; channel setup skipped")
             return
     for guild in bot.guilds:
-        # Provision the two high-priority tsunami destinations before the much
-        # larger WFO directory so WFO setup cannot delay their ACL configuration.
-        try:
-            await ensure_tsunami_channels(guild)
-        except discord.Forbidden:
-            log.exception("Cannot provision PTWC/NTWC channels in %s; bot needs Manage Channels and Manage Roles.", guild.name)
-        except Exception:
-            log.exception("PTWC/NTWC channel provisioning failed in %s", guild.name)
         try:
             await ensure_server_layout(guild)
         except discord.Forbidden:
@@ -1380,8 +1380,6 @@ async def on_ready() -> None:
         poll_nws.start()
     if not poll_hazardous_weather_outlooks.is_running():
         poll_hazardous_weather_outlooks.start()
-    if not poll_tsunami_centers.is_running():
-        poll_tsunami_centers.start()
 
 
 def directory_pages() -> list[str]:
