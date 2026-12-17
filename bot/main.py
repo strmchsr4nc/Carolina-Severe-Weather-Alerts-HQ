@@ -273,39 +273,13 @@ def mark_posted(alert_id: str, office_id: str, status: str) -> None:
 
 
 async def make_bot_can_post(channel: discord.TextChannel) -> None:
-    """Grant posting access through the bot's dedicated Discord role overwrite.
-
-    @everyone remains read-only. A role overwrite is used instead of relying
-    solely on a member overwrite so Discord's role/channel permission
-    resolution consistently grants Send Messages and Embed Links.
-    """
+    """Grant posting access only to the bot member; everyone else stays read-only."""
     bot_member = channel.guild.me
     if bot_member is None:
         raise RuntimeError("Bot member is unavailable for this guild")
 
-    # Prefer the bot's integration-managed role; otherwise use its highest
-    # non-everyone role. Do not grant posting to unrelated member roles.
-    bot_roles = [role for role in bot_member.roles
-                 if role != channel.guild.default_role and role.managed]
-    if not bot_roles and bot_member.top_role != channel.guild.default_role:
-        bot_roles = [bot_member.top_role]
-    # Some Discord applications have no separate managed bot role. A
-    # member-specific overwrite is still valid and is sufficient to grant
-    # this bot posting access without granting it to ordinary members.
-    for role in bot_roles:
-        overwrite = channel.overwrites_for(role)
-        overwrite.view_channel = True
-        overwrite.read_message_history = True
-        overwrite.send_messages = True
-        overwrite.embed_links = True
-        await channel.set_permissions(
-            role,
-            overwrite=overwrite,
-            reason="Allow the dedicated alert-bot role to publish official feed embeds; members remain read-only",
-        )
-
-    # Discord applies a member-specific overwrite after role overwrites.
-    # Clear any stale member-level deny and explicitly allow the bot itself.
+    # Discord rejects edits to some integration-managed role overwrites.
+    # Use a member-specific overwrite directly instead of touching bot roles.
     member_overwrite = channel.overwrites_for(bot_member)
     member_overwrite.view_channel = True
     member_overwrite.read_message_history = True
@@ -314,14 +288,14 @@ async def make_bot_can_post(channel: discord.TextChannel) -> None:
     await channel.set_permissions(
         bot_member,
         overwrite=member_overwrite,
-        reason="Override stale bot-member channel denies while preserving @everyone read-only access",
+        reason="Allow only the alert bot account to publish; ordinary members remain read-only",
     )
 
     effective = channel.permissions_for(bot_member)
     if not (effective.view_channel and effective.read_message_history
             and effective.send_messages and effective.embed_links):
         raise RuntimeError(
-            "Bot role overwrite did not produce required effective permissions: "
+            "Bot member overwrite did not produce required effective permissions: "
             f"view={effective.view_channel}, history={effective.read_message_history}, "
             f"send={effective.send_messages}, embeds={effective.embed_links}"
         )
