@@ -204,8 +204,15 @@ def office_from_alert(props: dict[str, Any]) -> str | None:
         vtec_values = [vtec_values]
     for value in vtec_values:
         for candidate in re.findall(r"(?<![A-Z0-9])([A-Z][A-Z0-9]{3})(?=\.)", str(value).upper()):
-            if candidate in OFFICES:
-                return candidate
+            # VTEC can use P-prefixed four-character identifiers (e.g. PAJK).
+            # Normalize those to the K-prefixed three-letter CWA key used by
+            # the bot's NOAA coverage map, while preserving exact matches.
+            normalized_candidates = [candidate]
+            if len(candidate) == 4 and candidate[0] in {"P", "A"}:
+                normalized_candidates.append("K" + candidate[-3:])
+            for normalized in normalized_candidates:
+                if normalized in OFFICES:
+                    return normalized
 
     # UGC zone/county identifiers begin with the two-character state FIPS,
     # not a WFO. Do not guess an office from state alone.
